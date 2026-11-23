@@ -24,10 +24,35 @@ pub fn command_line(exe: &str) -> String {
     format!("\"{exe}\" {AUTOSTART_ARG}")
 }
 
-/// 启动时是否需要补写：想开且当前没开（对照 `want_autostart && !al.is_enabled()`）。
-/// 已经开着就不动——尤其不能把用户已有的自启项改指向别的 exe。
-pub fn should_enable(want: bool, enabled: bool) -> bool {
-    want && !enabled
+pub fn exe_of(value: &str) -> &str {
+    let value = value.trim();
+    match value.strip_prefix('"') {
+        Some(rest) => rest.split('"').next().unwrap_or(""),
+        None => value.split_whitespace().next().unwrap_or(""),
+    }
+}
+
+pub fn needs_write(want: bool, current: Option<&str>, exe: &str) -> bool {
+    if !want {
+        return false;
+    }
+    match current {
+        None => true,
+        Some(value) => !exe_of(value).eq_ignore_ascii_case(exe),
+    }
+}
+
+pub fn should_remove(want: bool, current: Option<&str>) -> bool {
+    !want && current.is_some()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Current(String),
+    Written(String),
+    Removed,
+    Absent,
+    Failed,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -94,8 +119,10 @@ impl Registry {
                 return None;
             }
             let u16s: Vec<u16> = buf[..len2 as usize]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
                 .take_while(|c| *c != 0)
                 .collect();
             Some(String::from_utf16_lossy(&u16s))
@@ -137,35 +164,40 @@ impl Drop for Registry {
     }
 }
 
-/// 现进程 exe 的自启命令行（自启开关与诊断共用）。
-pub fn current_command_line() -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
-    Some(command_line(&exe.to_string_lossy()))
-}
-
-/// 启动时的自启处理：只补写、不改指向。
-pub fn ensure(want: bool) -> Option<String> {
-    let reg = Registry::open()?;
-    if should_enable(want, reg.is_enabled()) {
-        if let Some(cmd) = current_command_line() {
-            if reg.set(&cmd) {
-                return Some(cmd);
-            }
-        }
+pub fn ensure(want: bool, exe: &str) -> Outcome {
+    let Some(reg) = Registry::open() else {
+        return Outcome::Failed;
+    };
+    let current = reg.read();
+    if needs_write(want, current.as_deref(), exe) {
+        let cmd = command_line(exe);
+        return if reg.set(&cmd) {
+            Outcome::Written(cmd)
+        } else {
+            Outcome::Failed
+        };
     }
-    reg.read()
+    if should_remove(want, current.as_deref()) {
+        return if reg.clear() {
+            Outcome::Removed
+        } else {
+            Outcome::Failed
+        };
+    }
+    match current {
+        Some(value) => Outcome::Current(value),
+        None => Outcome::Absent,
+    }
 }
 
 /// 托盘「开机自启」开关：写/删 HKCU Run，返回是否达到目标状态。
-pub fn set_enabled(on: bool) -> bool {
+pub fn set_enabled(on: bool, exe: &str) -> bool {
     let Some(reg) = Registry::open() else {
         return false;
     };
     if on {
-        let Some(cmd) = current_command_line() else {
-            return false;
-        };
-        reg.set(&cmd)
+        let cmd = command_line(exe);
+        reg.set(&cmd) && reg.read().as_deref() == Some(cmd.as_str())
     } else {
         reg.clear() && !reg.is_enabled()
     }
@@ -200,6 +232,8 @@ pub fn selftest() -> bool {
 mod tests {
     use super::*;
 
+    const EXE: &str = r"D:\code\vibe coding\桌面网络监看器\dist\NetGlass.exe";
+
     #[test]
     fn command_line_quotes_the_path_and_adds_silent() {
         assert_eq!(
@@ -209,19 +243,82 @@ mod tests {
     }
 
     #[test]
-    fn enable_only_when_missing() {
-        assert!(should_enable(true, false), "想开且没开 → 补写");
-        assert!(!should_enable(true, true), "已经开着 → 不碰（别改指向）");
-        assert!(!should_enable(false, false), "不想开 → 不写");
-        assert!(
-            !should_enable(false, true),
-            "不想开也不主动删（保持现版语义）"
-        );
-    }
-
-    #[test]
     fn run_key_and_value_name_match_the_webview_version() {
         assert_eq!(RUN_KEY, r"Software\Microsoft\Windows\CurrentVersion\Run");
         assert_eq!(VALUE_NAME, "NetGlass");
+    }
+
+    #[test]
+    fn exe_of_unwraps_quoted_and_bare_command_lines() {
+        assert_eq!(
+            exe_of("\"D:\\a b\\NetGlass.exe\" --silent"),
+            "D:\\a b\\NetGlass.exe"
+        );
+        assert_eq!(
+            exe_of("D:\\a\\NetGlass.exe --silent"),
+            "D:\\a\\NetGlass.exe"
+        );
+        assert_eq!(exe_of("  \"D:\\a\\NetGlass.exe\"  "), "D:\\a\\NetGlass.exe");
+        assert_eq!(exe_of(""), "");
+        assert_eq!(exe_of("\"\" --silent"), "");
+    }
+
+    #[test]
+    fn enabled_config_writes_when_the_value_is_missing() {
+        assert!(needs_write(true, None, EXE), "配置开启 + 注册表缺失 → 写入");
+        assert!(!should_remove(true, None));
+    }
+
+    #[test]
+    fn enabled_config_keeps_a_value_that_already_points_at_this_exe() {
+        let same = command_line(EXE);
+        assert!(!needs_write(true, Some(&same), EXE));
+        assert!(
+            !needs_write(true, Some(&same.to_uppercase()), EXE),
+            "路径比较不区分大小写"
+        );
+        assert!(!needs_write(true, Some("NetGlass.exe"), "NetGlass.exe"));
+    }
+
+    #[test]
+    fn enabled_config_rewrites_a_value_that_points_elsewhere() {
+        let stale = command_line(r"C:\old\NetGlass.exe");
+        assert!(
+            needs_write(true, Some(&stale), EXE),
+            "配置开启 + 路径不匹配 → 重写"
+        );
+        assert!(needs_write(
+            true,
+            Some(r"C:\old\NetGlass.exe --silent"),
+            EXE
+        ));
+    }
+
+    #[test]
+    fn disabled_config_removes_only_when_something_is_there() {
+        assert!(should_remove(
+            false,
+            Some("\"C:\\x\\NetGlass.exe\" --silent")
+        ));
+        assert!(!should_remove(false, None));
+        assert!(!needs_write(
+            false,
+            Some("\"C:\\x\\NetGlass.exe\" --silent"),
+            EXE
+        ));
+        assert!(!should_remove(
+            true,
+            Some("\"C:\\x\\NetGlass.exe\" --silent")
+        ));
+    }
+
+    #[test]
+    fn silent_flag_survives_every_rewrite() {
+        for exe in [EXE, r"C:\NetGlass.exe", r"\\server\share\NetGlass.exe"] {
+            let cmd = command_line(exe);
+            assert!(cmd.ends_with(" --silent"), "{cmd}");
+            assert!(cmd.starts_with('"') && cmd.contains("\" "), "{cmd}");
+            assert_eq!(exe_of(&cmd), exe);
+        }
     }
 }

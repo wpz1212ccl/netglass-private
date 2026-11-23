@@ -4,7 +4,11 @@
 //! 菜单用 `CreatePopupMenu`/`AppendMenuW`/`TrackPopupMenu`。菜单的**结构与 ID**
 //! 在 `menu.rs`（纯逻辑、可单测），这里只负责把它们画到 Win32 上。
 
+use std::cell::Cell;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use windows::core::{Result, GUID, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -37,12 +41,24 @@ const TOOLTIP: &str = "NetGlass";
 /// 内嵌的 PNG（从 `src-tauri/icons/tray.png` 复制，32×32 RGBA）。
 const TRAY_PNG: &[u8] = include_bytes!("../assets/tray.png");
 
+const MENU_WATCHDOG_MS: u64 = 4000;
+
+pub const BACKOFF_MS: [u32; 4] = [2_000, 4_000, 8_000, 16_000];
+pub const INTERACTIVE_ATTEMPTS: u32 = 4;
+pub const AUTOSTART_ATTEMPTS: u32 = 60;
+
+thread_local! {
+    static MENU_OPEN: Cell<bool> = const { Cell::new(false) };
+}
+
 /// 托盘图标句柄的持有者：退出时 `NIM_DELETE` + `DestroyIcon`，
 /// 否则任务栏会留下一个点了没反应的幽灵图标。
 pub struct Tray {
     hwnd: HWND,
     icon: HICON,
-    added: bool,
+    icon_owned: bool,
+    added: Arc<AtomicBool>,
+    retry: Option<Arc<AtomicBool>>,
     /// 菜单的 owner 窗口：**必须是一个可激活的普通窗口**。
     ///
     /// 主窗口是 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` 的 layered 窗口，
@@ -54,117 +70,89 @@ pub struct Tray {
 }
 
 impl Tray {
-    pub fn add(hwnd: HWND) -> Result<Self> {
-        let icon = load_tray_icon().unwrap_or_default();
+    pub fn add(hwnd: HWND, autostart: bool) -> Self {
+        let (icon, icon_owned) = load_icon_or_default();
         let owner = create_menu_owner().unwrap_or_default();
+        let added = Arc::new(AtomicBool::new(false));
         let mut tray = Self {
             hwnd,
             icon,
-            added: false,
+            icon_owned,
+            added: Arc::clone(&added),
+            retry: None,
             owner,
         };
-        let mut data = tray.data();
-        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
-        data.uCallbackMessage = WM_TRAYICON;
-        data.hIcon = icon;
-        fill_tip(&mut data.szTip, TOOLTIP);
-        tray.added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool();
-        if tray.added {
-            // V4 语义：回调 lparam 是坐标、wparam 是鼠标消息（菜单落点要用）。
-            data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            unsafe {
-                let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
-            }
+        if shell_add(hwnd, icon) {
+            added.store(true, Ordering::SeqCst);
+            log("tray: NIM_ADD ok");
+        } else {
+            log(&format!(
+                "tray: NIM_ADD failed; backing off (autostart={autostart})"
+            ));
+            tray.arm_retry(autostart);
         }
-        Ok(tray)
+        tray
     }
 
-    fn data(&self) -> NOTIFYICONDATAW {
-        NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: self.hwnd,
-            uID: TRAY_ID,
-            ..Default::default()
-        }
+    pub fn added(&self) -> bool {
+        self.added.load(Ordering::SeqCst)
     }
 
-    /// 在光标处弹菜单，返回用户选中的动作（取消 = None）。
-    pub fn show_menu(&self, items: &[Item], cursor: POINT) -> Option<MenuAction> {
-        unsafe {
-            let menu = build_menu(items)?;
-            // owner 必须能成为前台，否则菜单收不到输入（见 `owner` 字段注释）。
-            // 弹之前先把它设成前台，弹完补一条 WM_NULL（Win32 的既定做法：
-            // 否则菜单关掉后前台会悬空，下一次点击被吞）。
-            let owner = if self.owner.is_invalid() {
-                self.hwnd
-            } else {
-                self.owner
-            };
-            // owner 必须能成为前台，否则 TrackPopupMenu 收不到输入：菜单画得
-            // 出来，但鼠标点不中、Esc 也关不掉，而 UI 线程被它阻塞 = 整个应用
-            // 假死（实测过）。策略（T8 修订，用户反馈"右键菜单消失"）：
-            // ① 先尽力抢前台（attach shell 线程 + SetForegroundWindow）；
-            // ② 拿不到也**照弹**——TrackPopupMenu 的输入路由到 owner 窗口，
-            //    owner 是可激活的普通窗口，绝大多数场景可用；WebView 版
-            //    （tauri 托盘）从不预检前台权，行为对齐它。
-            // ③ 假死兜底：后台线程 4s 后若菜单仍开着（前台仍未回到 owner），
-            //    PostMessageW(WM_CANCELMODE) 强制关闭菜单，UI 线程解锁。
-            let got_fg = force_foreground(owner);
-            if !got_fg {
-                log("tray menu: foreground not acquired; showing menu anyway (cancel-watch armed)");
-            }
-            // 看门狗：4s 后若本线程仍在 TrackPopupMenu 里（菜单模态标志仍在），
-            // 发 WM_CANCELMODE 关菜单——TrackPopupMenu 返回 0，等价"取消"。
-            let owner_raw = owner.0 as isize;
-            let cancel = std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(4000));
-                // 若前台已是 owner，说明菜单正常交互中/已结束，不动。
-                let fg = unsafe { GetForegroundWindow() };
-                if !fg.is_invalid() && fg.0 as isize == owner_raw {
-                    return;
-                }
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(owner_raw as *mut _)),
-                        WM_CANCELMODE,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            });
-            let id = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
-                cursor.x,
-                cursor.y,
-                None,
-                owner,
-                None,
-            );
-            let _ = cancel.join();
-            let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
-            let _ = DestroyMenu(menu);
-            menu::action_of(id.0 as usize)
+    pub fn menu_owner(&self) -> HWND {
+        if self.owner.is_invalid() {
+            self.hwnd
+        } else {
+            self.owner
         }
     }
 
     /// 只改 tooltip 之外的状态时用（当前只在退出时删图标）。
     pub fn remove(&mut self) {
-        if !self.added {
+        if let Some(cancel) = self.retry.take() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        if !self.added.swap(false, Ordering::SeqCst) {
             return;
         }
-        let data = self.data();
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+        shell_delete(self.hwnd);
+    }
+
+    pub fn on_taskbar_created(&mut self) {
+        if let Some(cancel) = self.retry.take() {
+            cancel.store(true, Ordering::SeqCst);
         }
-        self.added = false;
+        self.added.store(false, Ordering::SeqCst);
+        log("tray: TaskbarCreated");
+        if shell_add(self.hwnd, self.icon) {
+            self.added.store(true, Ordering::SeqCst);
+            log("tray: re-added after TaskbarCreated");
+        } else {
+            log("tray: re-add after TaskbarCreated failed; backing off");
+            self.arm_retry(true);
+        }
+        reassert_topmost(self.hwnd);
+    }
+
+    fn arm_retry(&mut self, autostart: bool) {
+        if let Some(cancel) = self.retry.take() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        self.retry = spawn_retry(
+            self.hwnd.0 as isize,
+            self.icon.0 as isize,
+            Arc::clone(&self.added),
+            autostart,
+        );
+        if self.retry.is_none() {
+            log("tray: retry thread unavailable; icon stays missing");
+        }
     }
 }
 
 impl Drop for Tray {
     fn drop(&mut self) {
         self.remove();
-        if !self.icon.is_invalid() {
+        if self.icon_owned && !self.icon.is_invalid() {
             unsafe {
                 let _ = DestroyIcon(self.icon);
             }
@@ -174,6 +162,224 @@ impl Drop for Tray {
                 let _ = DestroyWindow(self.owner);
             }
         }
+    }
+}
+
+pub fn retry_delay_ms(attempt: u32, autostart: bool) -> Option<u32> {
+    let cap = if autostart {
+        AUTOSTART_ATTEMPTS
+    } else {
+        INTERACTIVE_ATTEMPTS
+    };
+    if attempt >= cap {
+        return None;
+    }
+    Some(BACKOFF_MS[(attempt as usize).min(BACKOFF_MS.len() - 1)])
+}
+
+fn spawn_retry(
+    hwnd: isize,
+    icon: isize,
+    added: Arc<AtomicBool>,
+    autostart: bool,
+) -> Option<Arc<AtomicBool>> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&cancel);
+    let handle = std::thread::Builder::new()
+        .name("netglass-tray-retry".to_string())
+        .spawn(move || {
+            let hwnd = HWND(hwnd as *mut c_void);
+            let source = HICON(icon as *mut c_void);
+            let Ok(copy) = (unsafe { CopyIcon(source) }) else {
+                log("tray: CopyIcon failed; no retries");
+                return;
+            };
+            let mut attempt = 0u32;
+            while let Some(ms) = retry_delay_ms(attempt, autostart) {
+                std::thread::sleep(Duration::from_millis(ms as u64));
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                    break;
+                }
+                if shell_add(hwnd, copy) {
+                    if stop.load(Ordering::SeqCst) {
+                        shell_delete(hwnd);
+                    } else {
+                        added.store(true, Ordering::SeqCst);
+                        log(&format!("tray: NIM_ADD recovered on attempt {attempt}"));
+                    }
+                    unsafe {
+                        let _ = DestroyIcon(copy);
+                    }
+                    return;
+                }
+                log(&format!("tray: NIM_ADD retry {attempt} failed"));
+                attempt += 1;
+            }
+            unsafe {
+                let _ = DestroyIcon(copy);
+            }
+            if !stop.load(Ordering::SeqCst) {
+                log(&format!(
+                    "tray: NIM_ADD gave up after {attempt} attempts (autostart={autostart})"
+                ));
+            }
+        });
+    match handle {
+        Ok(_) => Some(cancel),
+        Err(e) => {
+            log(&format!("tray: retry thread spawn failed: {e}"));
+            None
+        }
+    }
+}
+
+pub fn taskbar_created_message() -> u32 {
+    static MESSAGE: OnceLock<u32> = OnceLock::new();
+    *MESSAGE.get_or_init(|| {
+        let name = wide("TaskbarCreated");
+        unsafe { RegisterWindowMessageW(PCWSTR(name.as_ptr())) }
+    })
+}
+
+fn notify_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
+    let mut data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ID,
+        uCallbackMessage: WM_TRAYICON,
+        ..Default::default()
+    };
+    let mut flags = NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
+    if !icon.is_invalid() {
+        flags |= NIF_ICON;
+        data.hIcon = icon;
+    }
+    data.uFlags = flags;
+    fill_tip(&mut data.szTip, TOOLTIP);
+    data
+}
+
+fn shell_add(hwnd: HWND, icon: HICON) -> bool {
+    let data = notify_data(hwnd, icon);
+    let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool();
+    if ok {
+        let mut version = notify_data(hwnd, icon);
+        // V4 语义：回调 lparam 是坐标、wparam 是鼠标消息（菜单落点要用）。
+        version.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_SETVERSION, &version);
+        }
+    }
+    ok
+}
+
+fn shell_delete(hwnd: HWND) {
+    let data = notify_data(hwnd, HICON::default());
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+    }
+}
+
+fn reassert_topmost(hwnd: HWND) {
+    if hwnd.is_invalid() || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+fn load_icon_or_default() -> (HICON, bool) {
+    if let Some(icon) = load_tray_icon() {
+        return (icon, true);
+    }
+    log("tray: icon decode failed; falling back to system default");
+    match unsafe { LoadIconW(None, IDI_APPLICATION) } {
+        Ok(icon) => (icon, false),
+        Err(_) => (HICON::default(), false),
+    }
+}
+
+struct MenuOpen;
+
+impl Drop for MenuOpen {
+    fn drop(&mut self) {
+        MENU_OPEN.with(|m| m.set(false));
+    }
+}
+
+/// 在光标处弹菜单，返回用户选中的动作（取消 = None）。
+pub fn show_menu_at(owner: HWND, items: &[Item], cursor: POINT) -> Option<MenuAction> {
+    if owner.is_invalid() {
+        return None;
+    }
+    if MENU_OPEN.with(|m| m.get()) {
+        log("tray menu: already open; nested request ignored");
+        return None;
+    }
+    MENU_OPEN.with(|m| m.set(true));
+    let _open = MenuOpen;
+    unsafe {
+        let menu = build_menu(items)?;
+        // owner 必须能成为前台，否则 TrackPopupMenu 收不到输入：菜单画得
+        // 出来，但鼠标点不中、Esc 也关不掉，而 UI 线程被它阻塞 = 整个应用
+        // 假死（实测过）。策略（T8 修订，用户反馈"右键菜单消失"）：
+        // ① 先尽力抢前台（attach shell 线程 + SetForegroundWindow）；
+        // ② 拿不到也**照弹**——TrackPopupMenu 的输入路由到 owner 窗口，
+        //    owner 是可激活的普通窗口，绝大多数场景可用；WebView 版
+        //    （tauri 托盘）从不预检前台权，行为对齐它。
+        // ③ 假死兜底：后台线程 4s 后若菜单仍开着（前台仍未回到 owner），
+        //    PostMessageW(WM_CANCELMODE) 强制关闭菜单，UI 线程解锁。
+        let got_fg = force_foreground(owner);
+        if !got_fg {
+            log("tray menu: foreground not acquired; showing menu anyway (cancel-watch armed)");
+        }
+        let open = Arc::new(AtomicBool::new(true));
+        let watchdog = Arc::clone(&open);
+        let owner_raw = owner.0 as isize;
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(MENU_WATCHDOG_MS));
+            if !watchdog.load(Ordering::SeqCst) {
+                return;
+            }
+            let fg = GetForegroundWindow();
+            // 若前台已是 owner，说明菜单正常交互中/已结束，不动。
+            if !fg.is_invalid() && fg.0 as isize == owner_raw {
+                return;
+            }
+            let _ = PostMessageW(
+                Some(HWND(owner_raw as *mut _)),
+                WM_CANCELMODE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        });
+        let id = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+            cursor.x,
+            cursor.y,
+            None,
+            owner,
+            None,
+        );
+        open.store(false, Ordering::SeqCst);
+        // 弹之前先把它设成前台，弹完补一条 WM_NULL（Win32 的既定做法：
+        // 否则菜单关掉后前台会悬空，下一次点击被吞）。
+        let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        menu::action_of(id.0 as usize)
     }
 }
 
@@ -233,15 +439,7 @@ fn fg_class(h: HWND) -> String {
 }
 
 fn log(s: &str) {
-    use std::io::Write;
-    let p = std::env::temp_dir().join("netglass-log.txt");
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(p)
-    {
-        let _ = writeln!(f, "{s}");
-    }
+    crate::obs::info(s);
 }
 
 /// 菜单 owner：0×0 的隐藏普通窗口（可激活，但不显示）。
@@ -280,24 +478,44 @@ unsafe extern "system" fn menu_owner_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
 
 /// 按 `menu::items` 建一个真实的 Win32 弹出菜单（托盘菜单与自证诊断共用）。
 pub fn build_menu(items: &[Item]) -> Option<HMENU> {
-    unsafe {
-        let menu = CreatePopupMenu().ok()?;
-        for it in items {
-            match it.action {
-                None => {
-                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                }
-                Some(a) => {
-                    let mut flags = MF_STRING;
-                    if it.checked {
-                        flags |= MF_CHECKED;
-                    }
-                    let label = wide(&it.label);
-                    let _ = AppendMenuW(menu, flags, menu::id_of(a), PCWSTR(label.as_ptr()));
-                }
-            }
+    let menu = unsafe { CreatePopupMenu() }.ok()?;
+    fill_menu(menu, items);
+    Some(menu)
+}
+
+fn fill_menu(menu: HMENU, items: &[Item]) {
+    for it in items {
+        if it.is_separator() {
+            let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
+            continue;
         }
-        Some(menu)
+        let label = wide(&it.label);
+        if let Some(sub) = &it.submenu {
+            let Ok(child) = (unsafe { CreatePopupMenu() }) else {
+                continue;
+            };
+            fill_menu(child, sub);
+            let _ = unsafe {
+                AppendMenuW(
+                    menu,
+                    MF_POPUP | MF_STRING,
+                    child.0 as usize,
+                    PCWSTR(label.as_ptr()),
+                )
+            };
+            continue;
+        }
+        let Some(action) = it.action else {
+            continue;
+        };
+        let mut flags = MF_STRING;
+        if it.checked {
+            flags |= MF_CHECKED;
+        }
+        if it.disabled {
+            flags |= MF_GRAYED;
+        }
+        let _ = unsafe { AppendMenuW(menu, flags, menu::id_of(action), PCWSTR(label.as_ptr())) };
     }
 }
 
@@ -311,19 +529,30 @@ pub fn dump_menu(items: &[Item]) {
         };
         let count = GetMenuItemCount(Some(menu));
         println!("tray menu: items={count}");
-        for i in 0..count {
-            let mut buf = [0u16; 256];
-            let n = GetMenuStringW(menu, i as u32, Some(&mut buf), MF_BYPOSITION);
-            let label = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
-            let id = GetMenuItemID(menu, i);
-            let state = GetMenuState(menu, i as u32, MF_BYPOSITION);
-            println!(
-                "  [{i}] id={id} checked={} sep={} label={label:?}",
-                state & MF_CHECKED.0 != 0,
-                state & MF_SEPARATOR.0 != 0
-            );
-        }
+        dump_items(menu, 1);
         let _ = DestroyMenu(menu);
+    }
+}
+
+unsafe fn dump_items(menu: HMENU, depth: usize) {
+    let pad = "  ".repeat(depth);
+    let count = GetMenuItemCount(Some(menu));
+    for i in 0..count {
+        let mut buf = [0u16; 256];
+        let n = GetMenuStringW(menu, i as u32, Some(&mut buf), MF_BYPOSITION);
+        let label = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        let id = GetMenuItemID(menu, i);
+        let state = GetMenuState(menu, i as u32, MF_BYPOSITION);
+        println!(
+            "{pad}[{i}] id={id} checked={} sep={} disabled={} label={label:?}",
+            state & MF_CHECKED.0 != 0,
+            state & MF_SEPARATOR.0 != 0,
+            state & MF_GRAYED.0 != 0
+        );
+        let sub = GetSubMenu(menu, i);
+        if !sub.is_invalid() {
+            dump_items(sub, depth + 1);
+        }
     }
 }
 
@@ -527,5 +756,29 @@ mod tests {
         ] {
             assert_ne!(WM_TRAYICON, other);
         }
+    }
+
+    #[test]
+    fn backoff_follows_two_four_eight_sixteen_then_gives_up() {
+        let delays: Vec<Option<u32>> = (0..5).map(|a| retry_delay_ms(a, false)).collect();
+        assert_eq!(
+            delays,
+            vec![Some(2_000), Some(4_000), Some(8_000), Some(16_000), None]
+        );
+    }
+
+    #[test]
+    fn autostart_keeps_retrying_at_the_ceiling_with_a_cap() {
+        assert_eq!(retry_delay_ms(0, true), Some(2_000));
+        assert_eq!(retry_delay_ms(1, true), Some(4_000));
+        assert_eq!(retry_delay_ms(2, true), Some(8_000));
+        for attempt in 3..AUTOSTART_ATTEMPTS {
+            assert_eq!(
+                retry_delay_ms(attempt, true),
+                Some(16_000),
+                "attempt {attempt}"
+            );
+        }
+        assert_eq!(retry_delay_ms(AUTOSTART_ATTEMPTS, true), None);
     }
 }
