@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use windows::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GetIfEntry2, GetIfTable2, GetIpForwardTable2, GetIpInterfaceEntry,
-    MIB_IF_ROW2, MIB_IF_TABLE2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
+    FreeMibTable, GetIfEntry2, GetIfTable2, GetIpForwardTable2, GetIpInterfaceEntry, MIB_IF_ROW2,
+    MIB_IF_TABLE2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
 };
 use windows::Win32::Networking::WinSock::AF_INET;
 
@@ -234,14 +234,9 @@ fn read_row(index: u32) -> Option<(u64, u64, bool, u64)> {
         if GetIfEntry2(&mut row).0 != 0 {
             return None;
         }
-        let is_up = row.OperStatus.0 == IF_OPER_STATUS_UP
-            && row.MediaConnectState.0 == MEDIA_CONNECTED;
-        Some((
-            row.InOctets,
-            row.OutOctets,
-            is_up,
-            row.ReceiveLinkSpeed,
-        ))
+        let is_up =
+            row.OperStatus.0 == IF_OPER_STATUS_UP && row.MediaConnectState.0 == MEDIA_CONNECTED;
+        Some((row.InOctets, row.OutOctets, is_up, row.ReceiveLinkSpeed))
     }
 }
 

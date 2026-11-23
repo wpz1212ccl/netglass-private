@@ -92,7 +92,13 @@ mod tests {
         let labels: Vec<&str> = it.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(
             labels,
-            vec!["显示 / 隐藏", "锁定 / 解锁（Ctrl+Alt+L）", "开机自启", "", "退出"]
+            vec![
+                "显示 / 隐藏",
+                "锁定 / 解锁（Ctrl+Alt+L）",
+                "开机自启",
+                "",
+                "退出"
+            ]
         );
         assert!(it[2].checked, "开机自启勾选态跟随实际状态");
         assert!(it[3].action.is_none(), "第 4 项是分隔线");
@@ -123,5 +129,4 @@ mod tests {
         assert_eq!(action_of(0), None, "TrackPopupMenu 返回 0 表示取消");
         assert_eq!(action_of(999), None);
     }
-
 }

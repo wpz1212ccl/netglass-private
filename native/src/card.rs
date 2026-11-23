@@ -116,7 +116,10 @@ pub fn format_rate(v: f64) -> (String, String) {
     if mb >= 1.0 {
         (format!("{mb:.1}"), "MB/s".to_string())
     } else {
-        (format!("{}", (v / 1024.0).round() as i64), "KB/s".to_string())
+        (
+            format!("{}", (v / 1024.0).round() as i64),
+            "KB/s".to_string(),
+        )
     }
 }
 
@@ -330,18 +333,30 @@ mod tests {
             ("Watt 加速中".to_string(), Tone::Normal)
         );
         assert_eq!(proxy_foot(ProxyStatus::Via(23.4)).0, "23 ms");
-        assert_eq!(proxy_foot(ProxyStatus::Paused), ("暂停".to_string(), Tone::Warn));
-        assert_eq!(proxy_foot(ProxyStatus::Blocked), ("不通".to_string(), Tone::Error));
+        assert_eq!(
+            proxy_foot(ProxyStatus::Paused),
+            ("暂停".to_string(), Tone::Warn)
+        );
+        assert_eq!(
+            proxy_foot(ProxyStatus::Blocked),
+            ("不通".to_string(), Tone::Error)
+        );
         assert_eq!(
             proxy_foot(ProxyStatus::NotAccelerating("Watt")).0,
             "Watt 未加速"
         );
-        assert_eq!(proxy_foot(ProxyStatus::Off), ("未启用".to_string(), Tone::Warn));
+        assert_eq!(
+            proxy_foot(ProxyStatus::Off),
+            ("未启用".to_string(), Tone::Warn)
+        );
 
         assert_eq!(proxy_detail(ProxyStatus::Accelerating("Watt")).0, "加速中");
         assert_eq!(proxy_detail(ProxyStatus::Via(7.6)).0, "8 ms");
         assert_eq!(proxy_detail(ProxyStatus::Blocked).1, Tone::Error);
-        assert_eq!(proxy_detail(ProxyStatus::NotAccelerating("Watt")).0, "未加速");
+        assert_eq!(
+            proxy_detail(ProxyStatus::NotAccelerating("Watt")).0,
+            "未加速"
+        );
     }
 
     #[test]

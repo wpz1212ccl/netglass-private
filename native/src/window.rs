@@ -7,7 +7,7 @@ use windows::core::{Result, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetPixel, ReleaseDC,
-    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS, HBRUSH, HBITMAP,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HBRUSH,
     HDC, HGDIOBJ,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -171,7 +171,15 @@ impl Drop for Surface {
 }
 
 /// 把任意 32bpp premultiplied DIB 的 DC 贴到 layered window 上（形变帧共用）。
-pub fn present_dc(hwnd: HWND, src_dc: HDC, x: i32, y: i32, w: i32, h: i32, alpha: u8) -> Result<()> {
+pub fn present_dc(
+    hwnd: HWND,
+    src_dc: HDC,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    alpha: u8,
+) -> Result<()> {
     unsafe {
         let dst = POINT { x, y };
         let size = SIZE {
@@ -271,7 +279,15 @@ pub fn cursor_pos() -> POINT {
 
 pub fn set_pos(hwnd: HWND, x: i32, y: i32) {
     unsafe {
-        let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
     }
 }
 
@@ -305,7 +321,11 @@ pub fn screen_pixel(x: i32, y: i32) -> (u8, u8, u8) {
         ReleaseDC(None, dc);
         // COLORREF is 0x00BBGGRR
         let v = c.0;
-        ((v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8)
+        (
+            (v & 0xFF) as u8,
+            ((v >> 8) & 0xFF) as u8,
+            ((v >> 16) & 0xFF) as u8,
+        )
     }
 }
 

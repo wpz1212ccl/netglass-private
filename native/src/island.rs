@@ -87,7 +87,9 @@ impl Tint {
 
 fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
     let t = t.clamp(0.0, 1.0);
-    (a as f32 + (b as f32 - a as f32) * t).round().clamp(0.0, 255.0) as u8
+    (a as f32 + (b as f32 - a as f32) * t)
+        .round()
+        .clamp(0.0, 255.0) as u8
 }
 
 /// 三态色 0.4 s 插值；中途改目标从当前插值继续，不跳变。
@@ -194,10 +196,16 @@ mod tests {
         assert!(close(o0, 1.0) && close(s0, 1.0), "t=0 静态满亮");
 
         let (o500, s500) = breathe_at(500.0);
-        assert!(close(o500, 0.775) && close(s500, 0.9), "t=0.25: {o500},{s500}");
+        assert!(
+            close(o500, 0.775) && close(s500, 0.9),
+            "t=0.25: {o500},{s500}"
+        );
 
         let (o1000, s1000) = breathe_at(1000.0);
-        assert!(close(o1000, 0.55) && close(s1000, 0.8), "t=0.5: {o1000},{s1000}");
+        assert!(
+            close(o1000, 0.55) && close(s1000, 0.8),
+            "t=0.5: {o1000},{s1000}"
+        );
 
         let (o1500, s1500) = breathe_at(1500.0);
         assert!(close(o1500, 0.775) && close(s1500, 0.9));
@@ -220,7 +228,10 @@ mod tests {
     #[test]
     fn breathe_only_when_visible_island_on_ac() {
         assert!(should_breathe(true, false, false, false));
-        assert!(!should_breathe(false, false, false, false), "展开/隐藏不呼吸");
+        assert!(
+            !should_breathe(false, false, false, false),
+            "展开/隐藏不呼吸"
+        );
         assert!(!should_breathe(true, true, false, false), "电池供电静态点");
         assert!(!should_breathe(true, false, true, false), "隐藏时暂停");
         assert!(!should_breathe(true, false, false, true), "形变期间暂停");
@@ -272,7 +283,10 @@ mod tests {
     fn capsule_radius_clamps_to_half_height() {
         assert!(close(capsule_radius(216.0, 51.0, 1.5), 25.5));
         assert!(close(capsule_radius(243.0, 63.0, 1.5), 31.5));
-        assert!(close(capsule_radius(144.0, 34.0, 1.0), 17.0), "21px 被钳到 h/2");
+        assert!(
+            close(capsule_radius(144.0, 34.0, 1.0), 17.0),
+            "21px 被钳到 h/2"
+        );
         assert!(close(capsule_radius(162.0, 42.0, 1.0), 21.0));
         assert!(close(capsule_radius(200.0, 34.0, 1.0), 17.0));
     }

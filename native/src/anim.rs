@@ -83,14 +83,22 @@ pub fn start(target: Target, initial: Rect) {
 
 pub fn animate_to(rect: Rect, motion: Motion) {
     if let Some(tx) = TX.get() {
-        let _ = tx.send(Command { rect, motion, snap: false });
+        let _ = tx.send(Command {
+            rect,
+            motion,
+            snap: false,
+        });
     }
 }
 
 /// 不播动画，直接把窗口摆到目标（显示隐藏窗口、启动时用）。
 pub fn snap_to(rect: Rect) {
     if let Some(tx) = TX.get() {
-        let _ = tx.send(Command { rect, motion: Motion::new(0.3, 1.0), snap: true });
+        let _ = tx.send(Command {
+            rect,
+            motion: Motion::new(0.3, 1.0),
+            snap: true,
+        });
     }
 }
 
@@ -103,7 +111,11 @@ struct Spring {
 
 impl Spring {
     fn new(v: f64) -> Self {
-        Self { pos: v, vel: 0.0, target: v }
+        Self {
+            pos: v,
+            vel: 0.0,
+            target: v,
+        }
     }
     fn set(&mut self, v: f64) {
         self.pos = v;

@@ -9,8 +9,8 @@
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 
 /// 现版 tauri_plugin_autostart 用的值名（= productName）。
@@ -111,7 +111,13 @@ impl Registry {
         data.push(0);
         let bytes: Vec<u8> = data.iter().flat_map(|u| u.to_le_bytes()).collect();
         unsafe {
-            RegSetValueExW(self.key, PCWSTR(wide(self.value).as_ptr()), None, REG_SZ, Some(&bytes)) == ERROR_SUCCESS
+            RegSetValueExW(
+                self.key,
+                PCWSTR(wide(self.value).as_ptr()),
+                None,
+                REG_SZ,
+                Some(&bytes),
+            ) == ERROR_SUCCESS
         }
     }
 
@@ -207,7 +213,10 @@ mod tests {
         assert!(should_enable(true, false), "想开且没开 → 补写");
         assert!(!should_enable(true, true), "已经开着 → 不碰（别改指向）");
         assert!(!should_enable(false, false), "不想开 → 不写");
-        assert!(!should_enable(false, true), "不想开也不主动删（保持现版语义）");
+        assert!(
+            !should_enable(false, true),
+            "不想开也不主动删（保持现版语义）"
+        );
     }
 
     #[test]

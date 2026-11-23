@@ -5,7 +5,6 @@
 //! 因此用 DWrite 3 的 FontSetBuilder 建进程内 collection，再把 collection
 //! 传给 `CreateTextFormat`，字重按 OS/2 usWeightClass 匹配。
 
-
 pub static INTER_400: &[u8] = include_bytes!("../assets/inter-400.ttf");
 pub static INTER_450: &[u8] = include_bytes!("../assets/inter-450.ttf");
 pub static INTER_500: &[u8] = include_bytes!("../assets/inter-500.ttf");
@@ -36,7 +35,8 @@ fn u32be(b: &[u8], o: usize) -> Option<u32> {
 
 /// sfnt 魔数：0x00010000 / "true" / "OTTO"（后两者是可选的兼容写法）。
 pub fn is_sfnt(ttf: &[u8]) -> bool {
-    ttf.len() >= 4 && (&ttf[..4] == &[0u8, 1, 0, 0][..] || &ttf[..4] == b"true" || &ttf[..4] == b"OTTO")
+    ttf.len() >= 4
+        && (&ttf[..4] == &[0u8, 1, 0, 0][..] || &ttf[..4] == b"true" || &ttf[..4] == b"OTTO")
 }
 
 /// 从 name 表读 family name（nameID=1，Windows UTF-16BE 记录）。
@@ -80,9 +80,12 @@ pub fn family_name(ttf: &[u8]) -> Option<String> {
 /// DWrite 的系统字体集合里是否能看到 `family`。
 /// AddFontMemResourceEx 注册的是 GDI 私有字体集合；这里用于自证 DWrite
 /// 是否也命中了它（否则 CreateTextFormat 会静默回退 Segoe UI）。
-pub fn system_has_family(dwrite: &windows::Win32::Graphics::DirectWrite::IDWriteFactory, family: &str) -> bool {
-    use windows::core::PCWSTR;
+pub fn system_has_family(
+    dwrite: &windows::Win32::Graphics::DirectWrite::IDWriteFactory,
+    family: &str,
+) -> bool {
     use windows::core::BOOL;
+    use windows::core::PCWSTR;
     use windows::Win32::Graphics::DirectWrite::IDWriteFontCollection;
     let mut collection: Option<IDWriteFontCollection> = None;
     if unsafe { dwrite.GetSystemFontCollection(&mut collection, false) }.is_err() {
@@ -143,9 +146,7 @@ fn build_collection(
     use std::os::windows::ffi::OsStrExt;
 
     use windows::core::{Interface, PCWSTR};
-    use windows::Win32::Graphics::DirectWrite::{
-        IDWriteFactory5, IDWriteFontSetBuilder2,
-    };
+    use windows::Win32::Graphics::DirectWrite::{IDWriteFactory5, IDWriteFontSetBuilder2};
 
     let factory5: IDWriteFactory5 = dwrite.cast().ok()?;
     let dir = std::env::temp_dir().join("netglass-fonts");
@@ -158,7 +159,11 @@ fn build_collection(
         if stale {
             std::fs::write(&path, bytes).ok()?;
         }
-        let w: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let w: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
         unsafe { builder2.AddFontFile(PCWSTR(w.as_ptr())) }.ok()?;
     }
     let set = unsafe { builder.CreateFontSet() }.ok()?;
@@ -191,9 +196,9 @@ pub fn family_weights(
     let name: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
     let mut index = 0u32;
     let mut exists = BOOL(0);
-    let Ok(()) = (unsafe {
-        collection.FindFamilyName(PCWSTR(name.as_ptr()), &mut index, &mut exists)
-    }) else {
+    let Ok(()) =
+        (unsafe { collection.FindFamilyName(PCWSTR(name.as_ptr()), &mut index, &mut exists) })
+    else {
         return Vec::new();
     };
     if !exists.as_bool() {
@@ -246,7 +251,10 @@ pub fn dump(collection: &windows::Win32::Graphics::DirectWrite::IDWriteFontColle
             let Ok(font) = (unsafe { fam.GetFont(i) }) else {
                 continue;
             };
-            let face = unsafe { font.GetFaceNames() }.ok().map(|s| strings(&s)).unwrap_or_default();
+            let face = unsafe { font.GetFaceNames() }
+                .ok()
+                .map(|s| strings(&s))
+                .unwrap_or_default();
             println!(
                 "  font[{i}] weight={} stretch={:?} style={:?} face={face:?}",
                 unsafe { font.GetWeight() }.0,

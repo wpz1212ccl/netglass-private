@@ -72,15 +72,27 @@ mod tests {
     fn two_quick_clicks_at_same_spot_are_a_double_click() {
         let first = click(1000, 500, 300);
         assert!(is_double_click(Some(first), click(1200, 502, 301)));
-        assert!(is_double_click(Some(first), click(1500, 500, 300)), "500 ms 边界内");
+        assert!(
+            is_double_click(Some(first), click(1500, 500, 300)),
+            "500 ms 边界内"
+        );
     }
 
     #[test]
     fn slow_or_far_clicks_are_not_double_clicks() {
         let first = click(1000, 500, 300);
-        assert!(!is_double_click(Some(first), click(1600, 500, 300)), "超时不算");
-        assert!(!is_double_click(Some(first), click(1100, 540, 300)), "位移过大不算");
-        assert!(!is_double_click(None, click(1100, 500, 300)), "第一次点击不算");
+        assert!(
+            !is_double_click(Some(first), click(1600, 500, 300)),
+            "超时不算"
+        );
+        assert!(
+            !is_double_click(Some(first), click(1100, 540, 300)),
+            "位移过大不算"
+        );
+        assert!(
+            !is_double_click(None, click(1100, 500, 300)),
+            "第一次点击不算"
+        );
     }
 
     #[test]

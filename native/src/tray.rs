@@ -16,13 +16,13 @@ use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource, IWICImagingFactory,
     WICBitmapInterpolationModeHighQualityCubic, WICDecodeMetadataCacheOnDemand,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
-    NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -235,7 +235,11 @@ fn fg_class(h: HWND) -> String {
 fn log(s: &str) {
     use std::io::Write;
     let p = std::env::temp_dir().join("netglass-log.txt");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(p)
+    {
         let _ = writeln!(f, "{s}");
     }
 }
@@ -359,7 +363,12 @@ pub fn load_tray_icon() -> Option<HICON> {
         // 缩放到系统小图标尺寸（150% DPI 下是 24px），否则托盘里会被拉伸。
         let scaler = factory.CreateBitmapScaler().ok()?;
         scaler
-            .Initialize(&conv, size as u32, size as u32, WICBitmapInterpolationModeHighQualityCubic)
+            .Initialize(
+                &conv,
+                size as u32,
+                size as u32,
+                WICBitmapInterpolationModeHighQualityCubic,
+            )
             .ok()?;
         let src: IWICBitmapSource = scaler.into();
 

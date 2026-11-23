@@ -43,8 +43,8 @@ mod lock;
 mod menu;
 mod mode;
 mod morph;
-mod number;
 mod netmon;
+mod number;
 mod probe;
 mod render;
 mod tray;
@@ -58,12 +58,12 @@ use std::time::{Duration, Instant};
 
 use windows::core::Result;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey, TME_LEAVE,
     TRACKMOUSEEVENT,
-};
-use windows::Win32::UI::HiDpi::{
-    GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -772,7 +772,8 @@ impl App {
         // 双击的第二击必须沿用第一击的形态：第一击若已把形变目标改成卡片，
         // `effective_mode()` 此刻已返回 Expanded，按它判定就会把卡片又收回去。
         let mode_at_gesture_start = if dbl {
-            self.last_click_mode.unwrap_or_else(|| self.effective_mode())
+            self.last_click_mode
+                .unwrap_or_else(|| self.effective_mode())
         } else {
             self.effective_mode()
         };
@@ -859,7 +860,12 @@ impl App {
         let need = island && (self.breathe_on || !self.tint.settled());
         if need && !self.timer_on {
             unsafe {
-                let _ = SetTimer(Some(self.hwnd), TIMER_BREATHE, island::BREATHE_TICK.as_millis() as u32, None);
+                let _ = SetTimer(
+                    Some(self.hwnd),
+                    TIMER_BREATHE,
+                    island::BREATHE_TICK.as_millis() as u32,
+                    None,
+                );
             }
             self.timer_on = true;
             self.last_tick = Instant::now();
@@ -1077,7 +1083,12 @@ impl App {
             Some(i) => i.alias.clone(),
             None => "无网络".to_string(),
         };
-        self.state = if primary.is_some() { "已连接" } else { "无网络" }.to_string();
+        self.state = if primary.is_some() {
+            "已连接"
+        } else {
+            "无网络"
+        }
+        .to_string();
         self.link_mbps = primary.and_then(|i| i.link_mbps);
         match s.ifaces.iter().find(|i| i.kind == "wifi") {
             None => {
@@ -1102,7 +1113,10 @@ impl App {
         self.rate_up = s.total_up;
         let now = self.num_t0.elapsed().as_secs_f64() * 1000.0;
         let island = self.current_mode() == mode::UiMode::Island;
-        if self.numbers.on_sample(s.total_down, s.total_up, island, now) {
+        if self
+            .numbers
+            .on_sample(s.total_down, s.total_up, island, now)
+        {
             self.sync_num_timer();
         } else if !self.numbers.running() {
             self.apply_number_values();
@@ -1135,7 +1149,9 @@ impl App {
 
     fn on_num_timer(&mut self) {
         let now_instant = Instant::now();
-        let dt = (now_instant - self.num_last).as_secs_f64().clamp(0.0, number::MAX_DT);
+        let dt = (now_instant - self.num_last)
+            .as_secs_f64()
+            .clamp(0.0, number::MAX_DT);
         self.num_last = now_instant;
         let now = self.num_t0.elapsed().as_secs_f64() * 1000.0;
         let tick = self.numbers.tick(now, dt);
@@ -1591,7 +1607,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         if input::is_drag((start.x, start.y), (c.x, c.y)) {
                             app.press_moved = true;
                         }
-                        let r = anim::Rect::new(wx + (c.x - start.x), wy + (c.y - start.y), app.ui.w, app.ui.h);
+                        let r = anim::Rect::new(
+                            wx + (c.x - start.x),
+                            wy + (c.y - start.y),
+                            app.ui.w,
+                            app.ui.h,
+                        );
                         app.present_rect(r);
                     } else if !app.hover {
                         let mut tme = TRACKMOUSEEVENT {
@@ -2017,8 +2038,7 @@ fn run(args: &[String]) -> Result<()> {
     let card = layout.card();
 
     let show_after = parse_flag_value(args, "--show-after").is_some();
-    let start_visible =
-        !silent && mode_override != Some(ModeOverride::Hidden) && !show_after;
+    let start_visible = !silent && mode_override != Some(ModeOverride::Hidden) && !show_after;
     // 静默启动从胶囊态起步：gate 必须先走满 2 s 桌面 settle 才会给出 Expanded，
     // 在此之前 show_on_decide 一律不显窗（P1-3）。非静默直接以展开态冷启动。
     let initial_mode = match mode_override {
@@ -2237,16 +2257,15 @@ fn run(args: &[String]) -> Result<()> {
 
     // 单实例唤醒消息：UI 线程收到后由 wndproc 转给 App（P4-4）。
     unsafe {
-        let id = RegisterWindowMessageW(windows::core::PCWSTR(wide(instance::wake_message_name()).as_ptr()));
+        let id = RegisterWindowMessageW(windows::core::PCWSTR(
+            wide(instance::wake_message_name()).as_ptr(),
+        ));
         WAKE_MSG.with(|m| m.set(id));
     }
 
     // P4-2 快捷键：候选序与现版一致，取第一个注册成功的。
-    let hotkey = unsafe {
-        hotkey::pick(|c| {
-            RegisterHotKey(Some(hwnd), HOTKEY_ID, c.mods, c.vk).is_ok()
-        })
-    };
+    let hotkey =
+        unsafe { hotkey::pick(|c| RegisterHotKey(Some(hwnd), HOTKEY_ID, c.mods, c.vk).is_ok()) };
     log_boot(&format!("boot hotkey={:?}", hotkey.map(|h| h.label)));
 
     // P4-1 托盘：图标从内嵌 PNG 生成；失败也不影响主窗口（菜单可由快捷键兜底）。
@@ -2333,7 +2352,11 @@ fn run(args: &[String]) -> Result<()> {
             loop {
                 std::thread::sleep(Duration::from_millis(2400));
                 island = !island;
-                let m = if island { mode::UiMode::Island } else { mode::UiMode::Expanded };
+                let m = if island {
+                    mode::UiMode::Island
+                } else {
+                    mode::UiMode::Expanded
+                };
                 MODE.store(mode::mode_code(m), Ordering::Relaxed);
                 window::post(raw, window::WM_APP_MODE);
             }
@@ -2403,11 +2426,9 @@ fn run(args: &[String]) -> Result<()> {
                     anchor
                 } else if kind == mode::FgKind::App {
                     match fg_window_rect(fg) {
-                        Some(rect) => mode::pick_anchor(
-                            Some(rect),
-                            layout.island_center(),
-                            layout.screen,
-                        ),
+                        Some(rect) => {
+                            mode::pick_anchor(Some(rect), layout.island_center(), layout.screen)
+                        }
                         // 阴影/离屏辅助窗口拿不到可信矩形：保持当前挂载点
                         None => anchor,
                     }
@@ -2498,13 +2519,18 @@ fn fmt_hysteresis(v: f64, mb: &mut bool) -> (String, String) {
     if *mb {
         (format!("{m:.1}"), "MB/s".to_string())
     } else {
-        (format!("{}", (v / 1024.0).round() as i64), "KB/s".to_string())
+        (
+            format!("{}", (v / 1024.0).round() as i64),
+            "KB/s".to_string(),
+        )
     }
 }
 
 /// `--fonts`：自证 DWrite 进程内 collection 真的包含 Inter 及五个字重。
 fn fonts() -> Result<()> {
-    use windows::Win32::Graphics::DirectWrite::{DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED, IDWriteFactory};
+    use windows::Win32::Graphics::DirectWrite::{
+        DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED,
+    };
     let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
     match font::load_collection(&dwrite) {
         Some(c) => {
@@ -2514,7 +2540,10 @@ fn fonts() -> Result<()> {
         }
         None => println!("load_collection returned None (DWrite 3 unavailable?)"),
     }
-    println!("system has Inter = {}", font::system_has_family(&dwrite, "Inter"));
+    println!(
+        "system has Inter = {}",
+        font::system_has_family(&dwrite, "Inter")
+    );
     Ok(())
 }
 
@@ -2549,8 +2578,8 @@ fn demo_frame(hist: Vec<f64>) -> render::Frame {
 
 /// Times the paint path (no compositor) and reports process memory.
 fn bench() -> Result<()> {
-    use windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS;
     use windows::Win32::System::ProcessStatus::GetProcessMemoryInfo;
+    use windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS;
     use windows::Win32::System::Threading::GetCurrentProcess;
 
     fn ws_mb() -> f64 {
@@ -2613,8 +2642,7 @@ fn bench() -> Result<()> {
     island_frame.state.clear();
     island_frame.wifi.clear();
     island_frame.proxy.clear();
-    island_frame.details =
-        card::detail_rows(None, 0.0, None, 0.0, ("未启用", card::Tone::Warn));
+    island_frame.details = card::detail_rows(None, 0.0, None, 0.0, ("未启用", card::Tone::Warn));
     island_renderer.paint_island(&island_frame)?;
     island_renderer.bench_island_parts(&island_frame)?;
     let t0 = std::time::Instant::now();
@@ -2735,7 +2763,11 @@ fn selftest() -> Result<()> {
 
     let mut hist = vec![0.0f64; HIST];
     for (i, v) in hist.iter_mut().enumerate() {
-        *v = if i % 7 == 0 { 3.0e6 } else { 4.0e5 + (i as f64 * 9.1e4) };
+        *v = if i % 7 == 0 {
+            3.0e6
+        } else {
+            4.0e5 + (i as f64 * 9.1e4)
+        };
     }
     let frame = demo_frame(hist);
     renderer.paint(&frame)?;
@@ -2815,8 +2847,7 @@ fn selftest() -> Result<()> {
     island_frame.state.clear();
     island_frame.wifi.clear();
     island_frame.proxy.clear();
-    island_frame.details =
-        card::detail_rows(None, 0.0, None, 0.0, ("未启用", card::Tone::Warn));
+    island_frame.details = card::detail_rows(None, 0.0, None, 0.0, ("未启用", card::Tone::Warn));
     island_renderer.paint_island(&island_frame)?;
     let radius = island::capsule_radius(iw as f32, ih as f32, scale);
     let mut cap_any = 0u32;

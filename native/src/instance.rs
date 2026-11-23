@@ -5,9 +5,7 @@
 //! 判定与唤醒消息名是纯逻辑（单测），Win32 调用在下面。
 
 use windows::core::{Result, PCWSTR};
-use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, ERROR_ALREADY_EXISTS,
-};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, PostMessageW, RegisterWindowMessageW, ShowWindow, SW_SHOWNA,
@@ -84,7 +82,12 @@ pub fn wake_existing() -> Result<()> {
         let _ = ShowWindow(hwnd, SW_SHOWNA);
         let msg = RegisterWindowMessageW(PCWSTR(wide(WAKE_MESSAGE).as_ptr()));
         if msg != 0 {
-            let _ = PostMessageW(Some(hwnd), msg, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
+            let _ = PostMessageW(
+                Some(hwnd),
+                msg,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0),
+            );
         }
         Ok(())
     }

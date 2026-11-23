@@ -24,7 +24,8 @@ pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
     if x >= 1.0 {
         return 1.0;
     }
-    let curve = |u: f32| 3.0 * (1.0 - u) * (1.0 - u) * u * x1 + 3.0 * (1.0 - u) * u * u * x2 + u * u * u;
+    let curve =
+        |u: f32| 3.0 * (1.0 - u) * (1.0 - u) * u * x1 + 3.0 * (1.0 - u) * u * u * x2 + u * u * u;
     let (mut lo, mut hi) = (0.0f32, 1.0f32);
     for _ in 0..60 {
         let u = (lo + hi) / 2.0;
@@ -72,7 +73,10 @@ impl HoverFx {
     pub const IDLE: Self = Self {
         details_alpha: 0.0,
         details_dy: 4.0,
-        cells: [CellFx { alpha: 0.0, dy: 5.0 }; CELLS],
+        cells: [CellFx {
+            alpha: 0.0,
+            dy: 5.0,
+        }; CELLS],
         foot_alpha: 1.0,
         chart_alpha: 1.0,
         inner_dy: 0.0,
@@ -83,7 +87,10 @@ impl HoverFx {
     pub const HOVER: Self = Self {
         details_alpha: 1.0,
         details_dy: 0.0,
-        cells: [CellFx { alpha: 1.0, dy: 0.0 }; CELLS],
+        cells: [CellFx {
+            alpha: 1.0,
+            dy: 0.0,
+        }; CELLS],
         foot_alpha: 0.0,
         chart_alpha: 0.0,
         inner_dy: -1.0,
@@ -180,12 +187,40 @@ impl HoverAnim {
         let e = now_ms - self.start_ms;
         // (目标, cell 延迟, cell transform 时长, details 延迟, details transform 时长,
         //  foot 延迟, foot 时长, chart 延迟, chart 时长)
-        let (target, cell_delay, cell_dur, details_delay, details_dur, foot_delay, foot_dur,
-             chart_delay, chart_dur) = if self.entering
-        {
-            (HoverFx::HOVER, 40.0, 420.0, 60.0, 400.0, 0.0, 70.0, 0.0, 100.0)
+        let (
+            target,
+            cell_delay,
+            cell_dur,
+            details_delay,
+            details_dur,
+            foot_delay,
+            foot_dur,
+            chart_delay,
+            chart_dur,
+        ) = if self.entering {
+            (
+                HoverFx::HOVER,
+                40.0,
+                420.0,
+                60.0,
+                400.0,
+                0.0,
+                70.0,
+                0.0,
+                100.0,
+            )
         } else {
-            (HoverFx::IDLE, 0.0, 420.0, 0.0, 100.0, 120.0, 100.0, 180.0, 240.0)
+            (
+                HoverFx::IDLE,
+                0.0,
+                420.0,
+                0.0,
+                100.0,
+                120.0,
+                100.0,
+                180.0,
+                240.0,
+            )
         };
         let curve = ease_morph as fn(f32) -> f32;
         let f = self.from;

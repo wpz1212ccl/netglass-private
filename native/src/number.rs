@@ -324,7 +324,10 @@ mod tests {
             n.tick(i as f64 * 16.0, 0.016);
         }
         // 动画途中又来一帧更大的采样：继续跑，但窗口不续期（前端同语义）
-        assert!(!n.on_sample(8.0 * MB, 0.0, false, 80.0), "已在跑就不再 kick");
+        assert!(
+            !n.on_sample(8.0 * MB, 0.0, false, 80.0),
+            "已在跑就不再 kick"
+        );
         assert!(n.running());
         let t = n.tick(320.0, 0.016);
         assert!(t.finished, "窗口到点仍要收尾");

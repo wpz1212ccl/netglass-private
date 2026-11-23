@@ -158,7 +158,10 @@ mod tests {
         // 退场画完之后、尺寸还没落定之前：只有形状
         let to = rect(480, 300);
         assert!(!content_ready(150.0, UiMode::Expanded, rect(300, 190), to));
-        assert!(!content_ready(90.0, UiMode::Expanded, rect(217, 52), to), "形状刚起步");
+        assert!(
+            !content_ready(90.0, UiMode::Expanded, rect(217, 52), to),
+            "形状刚起步"
+        );
         assert!(!content_ready(300.0, UiMode::Expanded, rect(400, 250), to));
         // 时间到了但尺寸还差 10%：仍然不进场
         assert!(!content_ready(400.0, UiMode::Expanded, rect(432, 270), to));
@@ -174,7 +177,12 @@ mod tests {
         // 250 ms 时胶囊已可进场（尺寸也基本到位）
         assert!(content_ready(251.0, UiMode::Island, rect(215, 51), to));
         // 同一时刻卡片还不行：时间不够
-        assert!(!content_ready(251.0, UiMode::Expanded, rect(474, 296), rect(480, 300)));
+        assert!(!content_ready(
+            251.0,
+            UiMode::Expanded,
+            rect(474, 296),
+            rect(480, 300)
+        ));
     }
 
     #[test]

@@ -626,8 +626,14 @@ mod tests {
 
         // 托盘恢复后行为回到正常状态机（中途离开过桌面，需要重新 settle → 胶囊）
         g.set_manual_hidden(false);
-        assert_eq!(g.decide(t0 + TICK * 23, snap(FgKind::Desktop)), UiMode::Island);
-        assert_eq!(g.decide(t0 + TICK * 32, snap(FgKind::Desktop)), UiMode::Expanded);
+        assert_eq!(
+            g.decide(t0 + TICK * 23, snap(FgKind::Desktop)),
+            UiMode::Island
+        );
+        assert_eq!(
+            g.decide(t0 + TICK * 32, snap(FgKind::Desktop)),
+            UiMode::Expanded
+        );
     }
 
     #[test]
@@ -712,15 +718,27 @@ mod tests {
     fn pin_holds_expanded_for_eight_seconds() {
         let t0 = Instant::now();
         let until = Some(t0 + Duration::from_secs(PIN_SECS));
-        assert!(pinned_here(until, t0, 42, 42, FgKind::App), "同一前台窗口保持展开");
+        assert!(
+            pinned_here(until, t0, 42, 42, FgKind::App),
+            "同一前台窗口保持展开"
+        );
         assert!(pinned_here(until, t0, 42, 0, FgKind::Desktop), "桌面也保持");
-        assert!(pinned_here(until, t0, 42, 0, FgKind::ShellTransient), "任务栏路过也保持");
+        assert!(
+            pinned_here(until, t0, 42, 0, FgKind::ShellTransient),
+            "任务栏路过也保持"
+        );
         assert!(
             !pinned_here(until, t0, 42, 99, FgKind::App),
             "切到别的应用立即失效"
         );
-        assert!(!pinned_here(until, t0 + Duration::from_secs(8), 42, 42, FgKind::App), "8 秒后失效");
-        assert!(!pinned_here(None, t0, 42, 42, FgKind::App), "没有 pin 就是 false");
+        assert!(
+            !pinned_here(until, t0 + Duration::from_secs(8), 42, 42, FgKind::App),
+            "8 秒后失效"
+        );
+        assert!(
+            !pinned_here(None, t0, 42, 42, FgKind::App),
+            "没有 pin 就是 false"
+        );
     }
 
     #[test]

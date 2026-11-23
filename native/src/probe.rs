@@ -281,7 +281,10 @@ static PROC_CACHE: Mutex<(Option<Instant>, Vec<(String, u32)>)> = Mutex::new((No
 
 fn processes_cached() -> Vec<(String, u32)> {
     if let Ok(mut g) = PROC_CACHE.lock() {
-        if g.0.map(|t| t.elapsed() < Duration::from_secs(10)).unwrap_or(false) {
+        if g.0
+            .map(|t| t.elapsed() < Duration::from_secs(10))
+            .unwrap_or(false)
+        {
             return g.1.clone();
         }
         let procs = running_processes();
@@ -398,11 +401,7 @@ mod tests {
     #[test]
     fn accelerating_labels_match_known_exes() {
         let pids = [10, 20, 30];
-        let procs = procs(&[
-            ("sakuracat.exe", 10),
-            ("core.exe", 20),
-            ("chrome.exe", 30),
-        ]);
+        let procs = procs(&[("sakuracat.exe", 10), ("core.exe", 20), ("chrome.exe", 30)]);
         assert_eq!(accelerating_labels(&pids, &procs), vec!["SakuraCat"]);
     }
 

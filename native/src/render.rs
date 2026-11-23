@@ -7,13 +7,13 @@
 
 use std::cell::RefCell;
 
-use windows::core::{Interface, PCWSTR, Result};
+use windows::core::{Interface, Result, PCWSTR};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{AlphaBlend, BitBlt, HDC, BLENDFUNCTION, SRCCOPY};
+use windows::Win32::Graphics::Gdi::{AlphaBlend, BitBlt, BLENDFUNCTION, HDC, SRCCOPY};
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::card;
@@ -210,7 +210,8 @@ struct Pill {
 
 impl Renderer {
     pub fn new(mem_dc: HDC, w: i32, h: i32, scale: f32) -> Result<Self> {
-        let factory: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+        let factory: ID2D1Factory =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
 
         // SOFTWARE keeps the Intel UMD + d3d11 out of the process (~28 MB), at
@@ -263,18 +264,42 @@ impl Renderer {
             };
         let coll = collection.as_ref();
 
-        let f_title = Self::fmt(&dwrite, coll, family, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0 * s)?;
+        let f_title = Self::fmt(
+            &dwrite,
+            coll,
+            family,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            13.0 * s,
+        )?;
         let f_state = Self::fmt(&dwrite, coll, family, DWRITE_FONT_WEIGHT(450), 11.0 * s)?;
-        let f_num = Self::fmt(&dwrite, coll, family, DWRITE_FONT_WEIGHT_SEMI_BOLD, 46.0 * s)?;
+        let f_num = Self::fmt(
+            &dwrite,
+            coll,
+            family,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            46.0 * s,
+        )?;
         let f_unit = Self::fmt(&dwrite, coll, family, DWRITE_FONT_WEIGHT_MEDIUM, 13.0 * s)?;
         let f_up = Self::fmt(&dwrite, coll, family, DWRITE_FONT_WEIGHT(560), 14.0 * s)?;
         let f_upunit = Self::fmt(&dwrite, coll, family, DWRITE_FONT_WEIGHT_MEDIUM, 11.0 * s)?;
         let f_foot = Self::fmt(&dwrite, coll, family, DWRITE_FONT_WEIGHT_MEDIUM, 11.0 * s)?;
-        let f_foot_b = Self::fmt(&dwrite, coll, family, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.0 * s)?;
+        let f_foot_b = Self::fmt(
+            &dwrite,
+            coll,
+            family,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            11.0 * s,
+        )?;
         let f_cell = Self::fmt(&dwrite, coll, family, DWRITE_FONT_WEIGHT(450), 10.5 * s)?;
         let f_cell_val = Self::fmt(&dwrite, coll, family, DWRITE_FONT_WEIGHT(550), 10.5 * s)?;
         // 胶囊迷你数字：15px/600 + 10px 单位 + 10px 上行（#mDown/#mUnit/.mup）。
-        let f_mdown = Self::fmt(&dwrite, coll, family, DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0 * s)?;
+        let f_mdown = Self::fmt(
+            &dwrite,
+            coll,
+            family,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            15.0 * s,
+        )?;
         let f_munit = Self::fmt(&dwrite, coll, family, DWRITE_FONT_WEIGHT_NORMAL, 10.0 * s)?;
         let f_mup = Self::fmt(&dwrite, coll, family, DWRITE_FONT_WEIGHT_NORMAL, 10.0 * s)?;
 
@@ -298,9 +323,24 @@ impl Renderer {
         let b_warn = unsafe { rt.CreateSolidColorBrush(&c(196, 106, 0, 1.0), None)? };
         let b_err = unsafe { rt.CreateSolidColorBrush(&c(255, 59, 48, 1.0), None)? };
 
-        let pill_normal = Self::pill(&rt, w as f32, h as f32, island::glass_brightness(false, false))?;
-        let pill_hot = Self::pill(&rt, w as f32, h as f32, island::glass_brightness(true, false))?;
-        let pill_active = Self::pill(&rt, w as f32, h as f32, island::glass_brightness(false, true))?;
+        let pill_normal = Self::pill(
+            &rt,
+            w as f32,
+            h as f32,
+            island::glass_brightness(false, false),
+        )?;
+        let pill_hot = Self::pill(
+            &rt,
+            w as f32,
+            h as f32,
+            island::glass_brightness(true, false),
+        )?;
+        let pill_active = Self::pill(
+            &rt,
+            w as f32,
+            h as f32,
+            island::glass_brightness(false, true),
+        )?;
 
         // `.card` 的 172° 玻璃：普通/悬停两套 stop 之间插 9 档，hover 时逐帧量化。
         let (gs, ge) = Self::linear_172(w as f32, h as f32);
@@ -312,9 +352,18 @@ impl Renderer {
         }
 
         let hl1 = [
-            D2D1_GRADIENT_STOP { position: 0.0, color: c(255, 255, 255, 0.28) },
-            D2D1_GRADIENT_STOP { position: 0.58, color: c(255, 255, 255, 0.0) },
-            D2D1_GRADIENT_STOP { position: 1.0, color: c(255, 255, 255, 0.0) },
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: c(255, 255, 255, 0.28),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.58,
+                color: c(255, 255, 255, 0.0),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: c(255, 255, 255, 0.0),
+            },
         ];
         let b_hl1 = Self::radial(
             &rt,
@@ -324,9 +373,18 @@ impl Renderer {
             h as f32 * 0.9,
         )?;
         let hl2 = [
-            D2D1_GRADIENT_STOP { position: 0.0, color: c(255, 255, 255, 0.16) },
-            D2D1_GRADIENT_STOP { position: 0.62, color: c(255, 255, 255, 0.0) },
-            D2D1_GRADIENT_STOP { position: 1.0, color: c(255, 255, 255, 0.0) },
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: c(255, 255, 255, 0.16),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.62,
+                color: c(255, 255, 255, 0.0),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: c(255, 255, 255, 0.0),
+            },
         ];
         let b_hl2 = Self::radial(
             &rt,
@@ -336,9 +394,18 @@ impl Renderer {
             h as f32 * 0.7,
         )?;
         let blue = [
-            D2D1_GRADIENT_STOP { position: 0.0, color: c(10, 132, 255, 0.045) },
-            D2D1_GRADIENT_STOP { position: 0.62, color: c(10, 132, 255, 0.0) },
-            D2D1_GRADIENT_STOP { position: 1.0, color: c(10, 132, 255, 0.0) },
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: c(10, 132, 255, 0.045),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.62,
+                color: c(10, 132, 255, 0.0),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: c(10, 132, 255, 0.0),
+            },
         ];
         let b_blue = Self::radial(
             &rt,
@@ -348,8 +415,14 @@ impl Renderer {
             h as f32 * 0.5,
         )?;
         let bottom = [
-            D2D1_GRADIENT_STOP { position: 0.72, color: c(18, 28, 48, 0.0) },
-            D2D1_GRADIENT_STOP { position: 1.0, color: c(18, 28, 48, 0.035) },
+            D2D1_GRADIENT_STOP {
+                position: 0.72,
+                color: c(18, 28, 48, 0.0),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: c(18, 28, 48, 0.035),
+            },
         ];
         let b_bottom = Self::grad(
             &rt,
@@ -500,7 +573,9 @@ impl Renderer {
         start: Vector2,
         end: Vector2,
     ) -> Result<ID2D1LinearGradientBrush> {
-        let collection = unsafe { rt.CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)? };
+        let collection = unsafe {
+            rt.CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?
+        };
         let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
             startPoint: start,
             endPoint: end,
@@ -515,7 +590,9 @@ impl Renderer {
         radius_x: f32,
         radius_y: f32,
     ) -> Result<ID2D1RadialGradientBrush> {
-        let collection = unsafe { rt.CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)? };
+        let collection = unsafe {
+            rt.CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?
+        };
         let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
             center,
             gradientOriginOffset: Vector2::new(0.0, 0.0),
@@ -586,7 +663,13 @@ impl Renderer {
         ];
         Ok(Pill {
             base: Self::grad(rt, &base_stops, start, end)?,
-            r1: Self::radial(rt, &r1_stops, Vector2::new(w * 0.18, -h * 0.12), w * 1.2, h * 0.9)?,
+            r1: Self::radial(
+                rt,
+                &r1_stops,
+                Vector2::new(w * 0.18, -h * 0.12),
+                w * 1.2,
+                h * 0.9,
+            )?,
             r2: Self::radial(rt, &r2_stops, Vector2::new(w, 0.0), w * 0.9, h * 0.7)?,
         })
     }
@@ -635,12 +718,7 @@ impl Renderer {
 
     /// 把一条角点链拟合成 C1 连续的三次贝塞尔；端点切线显式给定，
     /// 保证与直边相接处没有折角。
-    fn add_corner(
-        sink: &ID2D1GeometrySink,
-        pts: &[Vector2],
-        start_dir: Vector2,
-        end_dir: Vector2,
-    ) {
+    fn add_corner(sink: &ID2D1GeometrySink, pts: &[Vector2], start_dir: Vector2, end_dir: Vector2) {
         let n = pts.len();
         let mut tangents = Vec::with_capacity(n);
         let start_len = vlen(vsub(pts[1], pts[0]));
@@ -678,7 +756,10 @@ impl Renderer {
             sink.BeginFigure(Vector2::new(2.0 * s, 6.2 * s), D2D1_FIGURE_BEGIN_HOLLOW);
             sink.AddArc(&D2D1_ARC_SEGMENT {
                 point: Vector2::new(14.0 * s, 6.2 * s),
-                size: D2D_SIZE_F { width: 9.0 * s, height: 9.0 * s },
+                size: D2D_SIZE_F {
+                    width: 9.0 * s,
+                    height: 9.0 * s,
+                },
                 rotationAngle: 0.0,
                 sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
                 arcSize: D2D1_ARC_SIZE_SMALL,
@@ -687,7 +768,10 @@ impl Renderer {
             sink.BeginFigure(Vector2::new(4.4 * s, 8.7 * s), D2D1_FIGURE_BEGIN_HOLLOW);
             sink.AddArc(&D2D1_ARC_SEGMENT {
                 point: Vector2::new(11.6 * s, 8.7 * s),
-                size: D2D_SIZE_F { width: 5.4 * s, height: 5.4 * s },
+                size: D2D_SIZE_F {
+                    width: 5.4 * s,
+                    height: 5.4 * s,
+                },
                 rotationAngle: 0.0,
                 sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
                 arcSize: D2D1_ARC_SIZE_SMALL,
@@ -719,7 +803,10 @@ impl Renderer {
         let geo = unsafe { factory.CreatePathGeometry()? };
         let sink = unsafe { geo.Open()? };
         unsafe {
-            sink.BeginFigure(Vector2::new(pts[0].0 * s, pts[0].1 * s), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.BeginFigure(
+                Vector2::new(pts[0].0 * s, pts[0].1 * s),
+                D2D1_FIGURE_BEGIN_HOLLOW,
+            );
             for p in &pts[1..] {
                 sink.AddLine(Vector2::new(p.0 * s, p.1 * s));
             }
@@ -736,12 +823,8 @@ impl Renderer {
     fn layout(&self, text: &str, fmt: &IDWriteTextFormat) -> Result<IDWriteTextLayout> {
         let w = wide(text);
         unsafe {
-            self.dwrite.CreateTextLayout(
-                &w[..w.len() - 1],
-                fmt,
-                self.p(600.0),
-                self.p(160.0),
-            )
+            self.dwrite
+                .CreateTextLayout(&w[..w.len() - 1], fmt, self.p(600.0), self.p(160.0))
         }
     }
 
@@ -950,7 +1033,8 @@ impl Renderer {
                 radiusX: r * 0.44,
                 radiusY: r,
             };
-            self.rt.DrawEllipse(&meridian, &self.b_ink2, stroke, &self.caps);
+            self.rt
+                .DrawEllipse(&meridian, &self.b_ink2, stroke, &self.caps);
         }
         Ok(())
     }
@@ -993,8 +1077,10 @@ impl Renderer {
         let top = cy - self.p(5.5);
         unsafe {
             self.rt.SetTransform(&Matrix3x2::translation(x, top));
-            self.rt.DrawGeometry(&self.icon_wifi, &self.b_ink3, 1.8 * s, &self.caps);
-            self.rt.DrawGeometry(&self.icon_wifi_slash, &self.b_ink3, 1.5 * s, &self.caps);
+            self.rt
+                .DrawGeometry(&self.icon_wifi, &self.b_ink3, 1.8 * s, &self.caps);
+            self.rt
+                .DrawGeometry(&self.icon_wifi_slash, &self.b_ink3, 1.5 * s, &self.caps);
             self.rt.SetTransform(&Matrix3x2::identity());
             self.b_dot.SetColor(&c(18, 21, 26, 0.50));
             self.rt.FillEllipse(
@@ -1014,7 +1100,8 @@ impl Renderer {
         let top = cy - self.p(5.5);
         unsafe {
             self.rt.SetTransform(&Matrix3x2::translation(x, top));
-            self.rt.DrawGeometry(&self.icon_bolt, &self.b_ink3, 1.8 * s, &self.caps);
+            self.rt
+                .DrawGeometry(&self.icon_bolt, &self.b_ink3, 1.8 * s, &self.caps);
             self.rt.SetTransform(&Matrix3x2::identity());
         }
         Ok(())
@@ -1129,17 +1216,45 @@ impl Renderer {
             )?
         };
         let line_stops = [
-            D2D1_GRADIENT_STOP { position: 0.0, color: c(10, 132, 255, 0.35) },
-            D2D1_GRADIENT_STOP { position: 0.70, color: c(10, 132, 255, 1.0) },
-            D2D1_GRADIENT_STOP { position: 1.0, color: c(0, 102, 214, 1.0) },
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: c(10, 132, 255, 0.35),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.70,
+                color: c(10, 132, 255, 1.0),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: c(0, 102, 214, 1.0),
+            },
         ];
-        let line = Self::grad(&target, &line_stops, Vector2::new(0.0, 0.0), Vector2::new(cw, 0.0))?;
+        let line = Self::grad(
+            &target,
+            &line_stops,
+            Vector2::new(0.0, 0.0),
+            Vector2::new(cw, 0.0),
+        )?;
         let area_stops = [
-            D2D1_GRADIENT_STOP { position: 0.0, color: c(10, 132, 255, 0.30) },
-            D2D1_GRADIENT_STOP { position: 0.55, color: c(10, 132, 255, 0.09) },
-            D2D1_GRADIENT_STOP { position: 1.0, color: c(10, 132, 255, 0.0) },
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: c(10, 132, 255, 0.30),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.55,
+                color: c(10, 132, 255, 0.09),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: c(10, 132, 255, 0.0),
+            },
         ];
-        let area = Self::grad(&target, &area_stops, Vector2::new(0.0, 0.0), Vector2::new(0.0, ch))?;
+        let area = Self::grad(
+            &target,
+            &area_stops,
+            Vector2::new(0.0, 0.0),
+            Vector2::new(0.0, ch),
+        )?;
         let base = unsafe { target.CreateSolidColorBrush(&c(18, 21, 26, 0.10), None)? };
         let bitmap = unsafe { target.GetBitmap()? };
         Ok(ChartCache {
@@ -1380,13 +1495,7 @@ impl Renderer {
         Ok(())
     }
 
-    fn fit_feat(
-        &self,
-        text: &str,
-        fmt: &IDWriteTextFormat,
-        max_w: f32,
-        tracking: f32,
-    ) -> String {
+    fn fit_feat(&self, text: &str, fmt: &IDWriteTextFormat, max_w: f32, tracking: f32) -> String {
         if self.measure_feat(text, fmt, false, tracking) <= max_w {
             return text.to_string();
         }
@@ -1410,7 +1519,8 @@ impl Renderer {
             self.rt.BeginDraw();
             self.rt.Clear(Some(&c(0, 0, 0, 0.0)));
             self.rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            self.rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            self.rt
+                .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         }
 
         // 1. 玻璃 + 内发丝（缓存位图，只有 hover 亮度档变化才重画）。
@@ -1553,7 +1663,11 @@ impl Renderer {
                 self.p(0.044),
             )?;
             x += w1 + self.p(3.0);
-            let wifi_fmt = if f.wifi_ok { &self.f_foot_b } else { &self.f_foot };
+            let wifi_fmt = if f.wifi_ok {
+                &self.f_foot_b
+            } else {
+                &self.f_foot
+            };
             x += self.draw_text_vcentered(
                 &self.rt,
                 &f.wifi,
@@ -1617,12 +1731,21 @@ impl Renderer {
                 } else {
                     (left + col_w + gap, right)
                 };
-                let value_w = self.measure_feat(&cell.value, &self.f_cell_val, true, self.p(-0.053));
+                let value_w =
+                    self.measure_feat(&cell.value, &self.f_cell_val, true, self.p(-0.053));
                 let label_brush = &self.b_ink2;
                 let value_brush = self.tone_brush(cell.tone);
                 Self::set_alpha(label_brush, alpha);
                 Self::set_alpha(value_brush, alpha);
-                self.draw_baseline(&cell.label, &self.f_cell, col_left, y, label_brush, false, 0.0)?;
+                self.draw_baseline(
+                    &cell.label,
+                    &self.f_cell,
+                    col_left,
+                    y,
+                    label_brush,
+                    false,
+                    0.0,
+                )?;
                 self.draw_baseline(
                     &cell.value,
                     &self.f_cell_val,
@@ -1795,7 +1918,8 @@ impl Renderer {
                 self.rt.BeginDraw();
                 self.rt.Clear(Some(&c(0, 0, 0, 0.0)));
                 self.rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                self.rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                self.rt
+                    .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 self.rt.FillRoundedRectangle(&body, &pill.base);
                 self.rt.FillRoundedRectangle(&body, &pill.r1);
                 self.rt.FillRoundedRectangle(&body, &pill.r2);
@@ -1920,11 +2044,7 @@ impl Renderer {
             *cache = Some(DotTiles {
                 key: String::new(),
                 tile,
-                surface: window::Surface::new(
-                    None,
-                    tile * island::BREATHE_PHASES as i32,
-                    tile,
-                )?,
+                surface: window::Surface::new(None, tile * island::BREATHE_PHASES as i32, tile)?,
             });
         }
         let t = cache.as_mut().unwrap();
@@ -1944,9 +2064,8 @@ impl Renderer {
                 self.rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             }
             for i in 0..island::BREATHE_PHASES {
-                let (alpha, scale) = island::breathe_at(
-                    i as f64 / island::BREATHE_PHASES as f64 * 2000.0,
-                );
+                let (alpha, scale) =
+                    island::breathe_at(i as f64 / island::BREATHE_PHASES as f64 * 2000.0);
                 let m = Matrix3x2::translation((i as i32 * tile) as f32, 0.0);
                 unsafe {
                     self.rt.SetTransform(&m);
@@ -2033,15 +2152,30 @@ impl Renderer {
     /// Micro-benchmark hook used by `--bench` to attribute paint cost.
     pub fn bench_parts(&self, f: &Frame) -> Result<()> {
         let t = std::time::Instant::now();
-        for _ in 0..200 { let _ = self.layout(&f.title, &self.f_title)?; }
-        eprintln!("  layout(title)        {:.3} ms", t.elapsed().as_secs_f64() * 1000.0 / 200.0);
+        for _ in 0..200 {
+            let _ = self.layout(&f.title, &self.f_title)?;
+        }
+        eprintln!(
+            "  layout(title)        {:.3} ms",
+            t.elapsed().as_secs_f64() * 1000.0 / 200.0
+        );
         let t = std::time::Instant::now();
-        for _ in 0..200 { let _ = self.layout("2.9", &self.f_num)?; }
-        eprintln!("  layout(number 46px)  {:.3} ms", t.elapsed().as_secs_f64() * 1000.0 / 200.0);
+        for _ in 0..200 {
+            let _ = self.layout("2.9", &self.f_num)?;
+        }
+        eprintln!(
+            "  layout(number 46px)  {:.3} ms",
+            t.elapsed().as_secs_f64() * 1000.0 / 200.0
+        );
         let t = std::time::Instant::now();
         let (cw, ch) = self.chart_size();
-        for _ in 0..200 { let _ = self.spark_geometry(&f.hist, 0.0, cw, 8.0, ch - 10.0, ch)?; }
-        eprintln!("  spark geometry       {:.3} ms", t.elapsed().as_secs_f64() * 1000.0 / 200.0);
+        for _ in 0..200 {
+            let _ = self.spark_geometry(&f.hist, 0.0, cw, 8.0, ch - 10.0, ch)?;
+        }
+        eprintln!(
+            "  spark geometry       {:.3} ms",
+            t.elapsed().as_secs_f64() * 1000.0 / 200.0
+        );
         Ok(())
     }
 

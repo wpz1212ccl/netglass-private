@@ -29,7 +29,6 @@ impl Lock {
         self.on = !self.on;
         self.on
     }
-
 }
 
 /// 状态行文案：现版前端把 `已锁定` 拼在连接状态后面（`index.html:478/654`）。

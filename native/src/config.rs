@@ -52,10 +52,12 @@ pub fn save_at(path: &Path, cfg: &Config) {
 /// 与 `serde_json::to_string_pretty` 同排版（两空格缩进、`": "`、无尾换行）。
 pub fn to_pretty(c: &Config) -> String {
     fn opt_i(v: Option<i32>) -> String {
-        v.map(|n| n.to_string()).unwrap_or_else(|| "null".to_string())
+        v.map(|n| n.to_string())
+            .unwrap_or_else(|| "null".to_string())
     }
     fn opt_b(v: Option<bool>) -> String {
-        v.map(|b| b.to_string()).unwrap_or_else(|| "null".to_string())
+        v.map(|b| b.to_string())
+            .unwrap_or_else(|| "null".to_string())
     }
     format!(
         "{{\n  \"x\": {},\n  \"y\": {},\n  \"locked\": {},\n  \"autostart\": {}\n}}",
@@ -258,7 +260,8 @@ impl<'a> Parser<'a> {
             b'n' => self.literal(b"null"),
             _ => {
                 let start = self.i;
-                while matches!(self.peek(), Some(c) if c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.' | b'e' | b'E')) {
+                while matches!(self.peek(), Some(c) if c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.' | b'e' | b'E'))
+                {
                     self.i += 1;
                 }
                 if self.i == start {
@@ -273,7 +276,12 @@ impl<'a> Parser<'a> {
 
 /// 可信的桌面锚点：两个坐标都在、不是旧版读到的 (0,0)、且卡片与屏幕有交集。
 /// 对照 `src-tauri/src/main.rs::resolve_home` + `is_on_screen`。
-pub fn usable_home(cfg: &Config, screen: anim::Rect, card_w: i32, card_h: i32) -> Option<(i32, i32)> {
+pub fn usable_home(
+    cfg: &Config,
+    screen: anim::Rect,
+    card_w: i32,
+    card_h: i32,
+) -> Option<(i32, i32)> {
     let (x, y) = (cfg.x?, cfg.y?);
     if x == 0 && y == 0 {
         return None;
@@ -294,7 +302,8 @@ mod tests {
     use super::*;
 
     /// 用户机器上 WebView 版实际写出的文件内容（只读对照，独立于本实现）。
-    const WEBVIEW_FILE: &str = "{\n  \"x\": 1041,\n  \"y\": 196,\n  \"locked\": false,\n  \"autostart\": null\n}";
+    const WEBVIEW_FILE: &str =
+        "{\n  \"x\": 1041,\n  \"y\": 196,\n  \"locked\": false,\n  \"autostart\": null\n}";
 
     fn screen() -> anim::Rect {
         anim::Rect::new(0, 0, 2560, 1600)
@@ -369,7 +378,14 @@ mod tests {
 
     #[test]
     fn rejects_malformed_input() {
-        for s in ["", "{", "{\"x\": }", "{\"x\": 1,}", "not json", "{\"x\": 1.5}"] {
+        for s in [
+            "",
+            "{",
+            "{\"x\": }",
+            "{\"x\": 1,}",
+            "not json",
+            "{\"x\": 1.5}",
+        ] {
             assert!(parse(s).is_none(), "should reject {s:?}");
         }
     }
