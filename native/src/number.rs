@@ -19,10 +19,13 @@ pub const MAX_DT: f64 = 0.05;
 /// 30 fps 渲染上限（`if (now - lastRender >= 30)`）。
 pub const RENDER_MIN_MS: f64 = 30.0;
 /// `kick()` 里的 `animUntil = last + 300`。
+#[allow(dead_code)]
 pub const ANIM_WINDOW_MS: f64 = 300.0;
 /// 起摆阈值的绝对下限：1 KB/s。
+#[allow(dead_code)]
 pub const MIN_DELTA: f64 = 1024.0;
 /// 起摆阈值的相对比例：1%。
+#[allow(dead_code)]
 pub const REL_DELTA: f64 = 0.01;
 /// settled 阈值：位置差与速度都小于 1。
 pub const SETTLED: f64 = 1.0;
@@ -96,6 +99,7 @@ impl NumberAnim {
     }
 
     /// 起摆阈值：`|total - t| > max(1024, t*0.01)`。
+    #[allow(dead_code)]
     pub fn changed(&self, total: f64) -> bool {
         (total - self.down.t).abs() > MIN_DELTA.max(self.down.t * REL_DELTA)
     }
@@ -103,6 +107,7 @@ impl NumberAnim {
     /// 1 Hz 采样（对照 `onSample`）。返回 true 表示刚起摆、需要开 16 ms 定时器。
     ///
     /// `island` 为真时对齐前端胶囊态：直接吸附，不跑动画。
+    #[allow(dead_code)]
     pub fn on_sample(&mut self, down: f64, up: f64, island: bool, now_ms: f64) -> bool {
         let changed = self.changed(down);
         self.down.t = down;
@@ -280,7 +285,7 @@ mod tests {
             now += 16.0;
         }
         let at = finished_at.expect("300 ms 窗口到点必须收尾");
-        assert!(at >= 288.0 && at <= 304.0, "应在 300 ms 附近收尾：{at}");
+        assert!((288.0..=304.0).contains(&at), "应在 300 ms 附近收尾：{at}");
         assert!(!n.running());
         let (d, u) = n.values();
         assert_eq!((d, u), (5.0 * MB, MB), "收尾时吸附到目标值");
