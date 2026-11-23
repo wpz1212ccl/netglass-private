@@ -33,8 +33,11 @@ mod anim;
 mod autostart;
 mod card;
 mod config;
+mod contrast;
+mod facts;
 mod font;
 mod fx;
+mod geometry;
 mod hotkey;
 mod input;
 mod instance;
@@ -45,9 +48,11 @@ mod mode;
 mod morph;
 mod netmon;
 mod number;
+mod obs;
 mod probe;
 mod render;
 mod tray;
+mod view;
 mod window;
 
 use std::cell::RefCell;
@@ -56,7 +61,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::core::Result;
+use windows::core::{Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -84,6 +89,8 @@ const TIMER_FADE: usize = 4;
 const TIMER_MORPH: usize = 5;
 /// 形变保险丝：弹簧异常时也必须收尾，不能卡在中间帧。
 const MORPH_TIMEOUT_MS: u64 = 2000;
+const TIMER_HOVER_INTENT: usize = 6;
+const HINT_MS: u64 = 6000;
 /// 全局快捷键 id（`RegisterHotKey`/`WM_HOTKEY` 共用）。
 const HOTKEY_ID: i32 = 1;
 
@@ -169,6 +176,13 @@ fn main() {
         }
         return;
     }
+    if args.iter().any(|a| a == "--contrast") {
+        if let Err(e) = contrast::run() {
+            eprintln!("contrast failed: {e:?}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(ms) = parse_morph_frame(&args) {
         if let Err(e) = morph_frame(ms, &args) {
             eprintln!("morph-frame failed: {e:?}");
@@ -194,12 +208,21 @@ fn main() {
         let hotkey = hotkey::pick(|_| true);
         let on = autostart::is_enabled();
         println!("hotkey={:?} autostart={on}", hotkey.map(|h| h.label));
-        tray::dump_menu(&menu::items(hotkey, on));
+        let state = menu::State {
+            hotkey,
+            autostart: on,
+            ..Default::default()
+        };
+        tray::dump_menu(&menu::items(&state));
         return;
     }
     if args.iter().any(|a| a == "--config") {
         println!("path={:?}", config::path());
         println!("{}", config::to_pretty(&config::load()));
+        return;
+    }
+    if args.iter().any(|a| a == "--facts") {
+        facts_dump();
         return;
     }
     if let Err(e) = run(&args) {
@@ -246,8 +269,11 @@ struct App {
     /// 岛态按下（玻璃 brightness .965）。
     active: bool,
     drag: Option<(POINT, i32, i32)>,
-    rx: Receiver<netmon::Sample>,
-    probe: Arc<Mutex<Option<probe::ProbePayload>>>,
+    rx: Receiver<facts::SystemFacts>,
+    view: view::ViewState,
+    facts: Option<facts::SystemFacts>,
+    cfg: config::Config,
+    settings: Arc<Mutex<facts::UserSettings>>,
 
     /// 呼吸灯状态（66 ms 定时器；DC/隐藏/展开时回到静态点）。
     battery: bool,
@@ -273,6 +299,7 @@ struct App {
     down: (String, String),
     up: (String, String),
     last_key: String,
+    probe_log_key: String,
     /// 展开态 hover 时间轴（16 ms 定时器只在动画期间运行）。
     hover_anim: fx::HoverAnim,
     hover_timer_on: bool,
@@ -283,9 +310,6 @@ struct App {
     number_timer_on: bool,
     num_t0: Instant,
     num_last: Instant,
-    /// 上行/下行当前显示的字节速率（未取整），供 content_key 判重。
-    rate_down: f64,
-    rate_up: f64,
 
     /// 形变状态机（P3-6）：None = 静止。
     morph: Option<Morph>,
@@ -303,9 +327,14 @@ struct App {
     /// 形变目标（`effective_mode`）误判成「卡片双击」。
     last_click_mode: Option<mode::UiMode>,
     click_t0: Instant,
-    /// 按下起点与当前矩形（拖动阈值 / 点击判定）。
-    press: Option<(POINT, i32, i32)>,
-    press_moved: bool,
+    gestures: input::GestureState,
+    thresholds: input::Thresholds,
+    drag_mode: mode::UiMode,
+    hover_gate: input::HoverGate,
+    hover_intent_on: bool,
+    hover_clock_ms: f64,
+    hover_rate: f64,
+    hint_until: Option<Instant>,
 
     /// 锁定态（P4-2）：写 `WS_EX_TRANSPARENT`，并写回 config.json。
     locked: lock::Lock,
@@ -351,20 +380,31 @@ impl App {
             0
         };
         let tint = self.tint.current();
-        let peak = self.hist.iter().cloned().fold(0.0f64, f64::max);
-        let peak_up = self.up_hist.iter().cloned().fold(0.0f64, f64::max);
-        let details = card::detail_rows(
-            self.latency,
-            peak,
-            self.link_mbps,
-            peak_up,
-            (&self.detail_proxy, self.detail_tone),
-        );
-        let now_ms = self.hover_t0.elapsed().as_secs_f64() * 1000.0;
+        let details = self.detail_cells();
+        let now_ms = self.hover_now();
+        let mut hover_fx = self.hover_anim.at(now_ms);
+        if anim::reduced_motion() {
+            hover_fx.details_dy = 0.0;
+            hover_fx.inner_dy = 0.0;
+            hover_fx.glass = 0.0;
+            for cell in hover_fx.cells.iter_mut() {
+                cell.dy = 0.0;
+            }
+        }
+        let mut dot = render::DotPaint {
+            rgb: tint.rgb,
+            glow: tint.glow,
+            alpha,
+            scale,
+            phase,
+        };
+        if self.dot_unknown() {
+            dot.rgb = (0x9A, 0xA1, 0xAA);
+            dot.glow = 0.0;
+        }
         render::Frame {
             title: self.title.clone(),
-            // 现版前端把锁定状态拼在连接状态后面（`index.html:478`）。
-            state: lock::state_text(&self.state, self.locked.is_on()),
+            state: self.display_state(),
             down_value: self.down.0.clone(),
             down_unit: self.down.1.clone(),
             up_value: self.up.0.clone(),
@@ -374,19 +414,37 @@ impl App {
             proxy: self.foot_proxy.clone(),
             proxy_tone: self.proxy_tone,
             details,
-            hist: self.hist.to_vec(),
-            hover: self.hover,
-            hover_fx: self.hover_anim.at(now_ms),
-            active: self.active,
-            dot: render::DotPaint {
-                rgb: tint.rgb,
-                glow: tint.glow,
-                alpha,
-                scale,
-                phase,
+            hist: if self.view.history_visible {
+                self.hist.to_vec()
+            } else {
+                Vec::new()
             },
+            hover: self.hover,
+            hover_fx,
+            active: self.active,
+            dot,
             content_alpha: self.content_alpha(),
         }
+    }
+
+    fn hover_now(&self) -> f64 {
+        self.hover_clock_ms + self.hover_t0.elapsed().as_secs_f64() * 1000.0 * self.hover_rate
+    }
+
+    fn hint_active(&self) -> bool {
+        !self.locked.is_on() && self.hint_until.is_some_and(|t| Instant::now() < t)
+    }
+
+    fn display_state(&self) -> String {
+        if self.hint_active() {
+            return "双击收回 · 拖动移动".to_string();
+        }
+        // 现版前端把锁定状态拼在连接状态后面（`index.html:478`）。
+        lock::state_text(&self.state, self.locked.is_on())
+    }
+
+    fn dot_unknown(&self) -> bool {
+        proxy_unknown(self.facts.as_ref())
     }
 
     /// 内容不透明度：退场（旧内容淡出）→ 0（纯形状）→ 进场（新内容淡入）。
@@ -404,6 +462,18 @@ impl App {
 
     fn current_mode(&self) -> mode::UiMode {
         mode::mode_from_code(self.applied)
+    }
+
+    fn target_of(&self, m: mode::UiMode) -> Option<anim::Rect> {
+        let mut layout = self.layout;
+        if m == mode::UiMode::Island {
+            if let Ok(anchor) = ISLAND_BASE.lock() {
+                if let Some(base) = *anchor {
+                    layout.island_pos = Some(base);
+                }
+            }
+        }
+        layout.target(m)
     }
 
     /// 交互判定用的形态：形变途中以**目标**形态为准。
@@ -429,13 +499,22 @@ impl App {
 
     /// 按 ULW 的 pptDst+psize 落位：形变期间尺寸来自弹簧，不碰 SetWindowPos。
     fn present_rect(&self, r: anim::Rect) {
-        let alpha = self.fade_alpha();
+        let alpha = self.window_alpha();
         let _ = self
             .ui
             .surface
             .present_rect_alpha(r.x, r.y, r.w, r.h, alpha);
         if let Ok(mut g) = PRESENTED.lock() {
             *g = r;
+        }
+    }
+
+    fn window_alpha(&self) -> u8 {
+        let base = self.fade_alpha();
+        if self.view.egress == view::EgressState::AllDown {
+            (u16::from(base) * 7 / 10) as u8
+        } else {
+            base
         }
     }
 
@@ -466,7 +545,7 @@ impl App {
                 }
             }
         }
-        let alpha = self.fade_alpha();
+        let alpha = self.window_alpha();
         let hwnd = self.hwnd;
         let shapes = self.shapes.as_ref().unwrap();
         if let Err(e) = shapes.paint(r.w, r.h, radius) {
@@ -505,7 +584,7 @@ impl App {
         }
         // 岛态 hover 放大 / 躲让：画布尺寸可能和目标不同，先按目标重建。
         if self.ui.w != r.w || self.ui.h != r.h {
-            if let Some(t) = self.layout.target(self.current_mode()) {
+            if let Some(t) = self.target_of(self.current_mode()) {
                 self.ensure_ui(t);
                 self.repaint();
             }
@@ -519,13 +598,19 @@ impl App {
             return;
         }
         match Ui::new(Some(self.hwnd), target.w, target.h, self.scale) {
-            Ok(ui) => self.ui = ui,
+            Ok(ui) => {
+                self.ui = ui;
+                self.apply_theme();
+            }
             Err(e) => log_line(&format!("ui rebuild err {e:?}")),
         }
     }
 
     fn apply_mode(&mut self, m: mode::UiMode) {
         let code = mode::mode_code(m);
+        if m != mode::UiMode::Hidden && self.visible {
+            reassert_topmost(self.hwnd.0 as isize);
+        }
         // 形变途中目标没变：不重开动画（形态线程 260 ms 一拍会重复报同一形态）。
         if let Some(morph) = &self.morph {
             if morph.target == m {
@@ -536,10 +621,17 @@ impl App {
         if self.applied == code && self.visible {
             return;
         }
+        if self.drag.is_some() {
+            self.drag = None;
+            self.gestures.capture_lost();
+            DRAGGING.store(0, Ordering::Relaxed);
+        }
         // 形态切换时 hover 时间轴归零：展开态的详情动画不能带进胶囊/隐藏态，
         // 反向切换也从头开始（鼠标若仍压着，下一次 WM_MOUSEMOVE 会重新触发）。
         self.hover = false;
         self.hover_anim.reset();
+        self.hover_gate = input::HoverGate::new();
+        self.kill_hover_intent();
         self.sync_hover_timer();
         // 躲让（形态线程）与 hover（UI 线程）共享挂载点/放大状态。
         self.layout.hot = HOT.load(Ordering::Relaxed) != 0;
@@ -551,6 +643,9 @@ impl App {
         }
 
         if m == mode::UiMode::Hidden {
+            self.drag = None;
+            self.gestures.capture_lost();
+            DRAGGING.store(0, Ordering::Relaxed);
             self.applied = code;
             MODE.store(code, Ordering::Relaxed);
             self.stop_morph();
@@ -572,7 +667,7 @@ impl App {
             return;
         }
 
-        let Some(target) = self.layout.target(m) else {
+        let Some(target) = self.target_of(m) else {
             return;
         };
         let was_hidden = !self.visible;
@@ -586,6 +681,7 @@ impl App {
             self.applied = code;
             // 首次显示 / 从隐藏态回来：先把目标尺寸的内容画好再露出来，避免空板。
             self.stop_morph();
+            self.publish();
             self.ensure_ui(target);
             self.repaint();
             self.present_rect(target);
@@ -594,6 +690,7 @@ impl App {
             }
             self.visible = true;
             VISIBLE_FLAG.store(1, Ordering::Relaxed);
+            reassert_topmost(self.hwnd.0 as isize);
             anim::snap_to(target);
             // 显示走 220 ms 淡入（`enter()` 的语义：内容已就绪，只淡不闪）
             self.fade = Some(Fade {
@@ -768,7 +865,8 @@ impl App {
             x: c.x,
             y: c.y,
         };
-        let dbl = input::is_double_click(self.last_click, now);
+        let dbl =
+            input::is_double_click_with(self.thresholds.double_click_ms, self.last_click, now);
         // 双击的第二击必须沿用第一击的形态：第一击若已把形变目标改成卡片，
         // `effective_mode()` 此刻已返回 Expanded，按它判定就会把卡片又收回去。
         let mode_at_gesture_start = if dbl {
@@ -894,6 +992,63 @@ impl App {
         }
     }
 
+    fn gesture_ms(&self) -> u64 {
+        self.click_t0.elapsed().as_millis() as u64
+    }
+
+    fn over_shape(&self, x: i32, y: i32) -> bool {
+        let r = *PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
+        if self.effective_mode() == mode::UiMode::Island {
+            geometry::hit(r, self.hover, self.scale, x, y)
+        } else {
+            x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
+        }
+    }
+
+    fn kill_hover_intent(&mut self) {
+        if self.hover_intent_on {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_HOVER_INTENT);
+            }
+            self.hover_intent_on = false;
+        }
+    }
+
+    fn arm_hover_intent(&mut self) {
+        if self.hover_intent_on {
+            return;
+        }
+        unsafe {
+            let _ = SetTimer(
+                Some(self.hwnd),
+                TIMER_HOVER_INTENT,
+                input::HOVER_INTENT_MS as u32,
+                None,
+            );
+        }
+        self.hover_intent_on = true;
+    }
+
+    fn on_hover_intent(&mut self) {
+        self.kill_hover_intent();
+        if !self.visible || self.morph.is_some() || self.drag.is_some() {
+            return;
+        }
+        if self.hover {
+            return;
+        }
+        let c = window::cursor_pos();
+        if !self.over_shape(c.x, c.y) {
+            return;
+        }
+        let now = self.gesture_ms();
+        if self.hover_gate.pointer(true, now) {
+            self.set_hover(true);
+        } else {
+            self.arm_hover_intent();
+        }
+    }
+
     /// 岛态 hover：144×34 → 162×42 弹簧放大（窗口矩形走 ULW，不跳变）。
     fn set_hot(&mut self, hot: bool) {
         if self.layout.hot == hot {
@@ -901,10 +1056,13 @@ impl App {
         }
         self.layout.hot = hot;
         HOT.store(hot as u8, Ordering::Relaxed);
+        if self.drag.is_some() {
+            return;
+        }
         if !self.visible || self.effective_mode() != mode::UiMode::Island {
             return;
         }
-        let Some(target) = self.layout.target(mode::UiMode::Island) else {
+        let Some(target) = self.target_of(mode::UiMode::Island) else {
             return;
         };
         // 形变途中：只把落点改成新的胶囊尺寸，弹簧继续朝它跑（速度连续）。
@@ -934,7 +1092,10 @@ impl App {
         if self.effective_mode() != mode::UiMode::Expanded || !self.visible {
             return;
         }
-        let now = self.hover_t0.elapsed().as_secs_f64() * 1000.0;
+        let now = self.hover_now();
+        self.hover_clock_ms = now;
+        self.hover_t0 = Instant::now();
+        self.hover_rate = hover_rate(on);
         self.hover_anim.begin(now, on);
         self.repaint();
         let r = *PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -961,7 +1122,7 @@ impl App {
     }
 
     fn on_hover_timer(&mut self) {
-        let now = self.hover_t0.elapsed().as_secs_f64() * 1000.0;
+        let now = self.hover_now();
         if self.hover_anim.done(now) {
             self.hover_anim.finish();
         }
@@ -975,39 +1136,36 @@ impl App {
 
     fn refresh(&mut self) {
         let mut last = None;
-        while let Ok(s) = self.rx.try_recv() {
-            last = Some(s);
+        while let Ok(f) = self.rx.try_recv() {
+            last = Some(f);
         }
-        if let Some(s) = last {
-            self.apply(&s);
-        }
-        let payload = self.probe.lock().ok().and_then(|g| g.clone());
-        let status = proxy_status(payload.as_ref());
-        let (foot, ftone) = card::proxy_foot(status);
-        let (detail, dtone) = card::proxy_detail(status);
-        self.foot_proxy = foot;
-        self.proxy_tone = ftone;
-        self.detail_proxy = detail;
-        self.detail_tone = dtone;
-        self.latency = payload
-            .as_ref()
-            .and_then(|p| if p.direct.ok { p.direct.ms } else { None });
-
-        // 呼吸灯三态色 + DC 条件；颜色变化走 0.4 s 插值。
         let mut dot_changed = false;
-        if let Some(p) = payload {
-            let color = self
-                .dot_override
-                .unwrap_or_else(|| island::dot_color(&p.proxy.accelerating));
-            if color != self.dot_target {
-                self.dot_target = color;
-                self.tint.set(color);
+        if let Some(f) = last {
+            let now = f.now;
+            self.view = view::reduce(&self.view, &f, now);
+            let probe_key = probe_log_key(&self.view);
+            if probe_key != self.probe_log_key {
+                self.probe_log_key = probe_key.clone();
+                log_line(&format!("probe state={probe_key}"));
+            }
+            let battery = f.env.power == facts::PowerSource::Battery;
+            if battery != self.battery {
+                self.battery = battery;
                 dot_changed = true;
             }
-            if p.battery != self.battery {
-                self.battery = p.battery;
-                dot_changed = true;
+            self.facts = Some(f);
+            if self.visible {
+                self.publish();
             }
+        }
+
+        let color = self
+            .dot_override
+            .unwrap_or_else(|| dot_of(&self.view.accelerator));
+        if color != self.dot_target {
+            self.dot_target = color;
+            self.tint.set(color);
+            dot_changed = true;
         }
         self.sync_timer();
 
@@ -1019,6 +1177,9 @@ impl App {
         // 弹簧目标），绝不能 repaint —— 否则旧形态画布会盖掉纯形状帧。
         if self.morph.is_some() {
             return;
+        }
+        if self.current_mode() == mode::UiMode::Expanded {
+            self.maybe_show_hint();
         }
         let mut need = false;
         let key = self.content_key();
@@ -1038,13 +1199,157 @@ impl App {
         }
     }
 
+    fn publish(&mut self) {
+        let adapter = match &self.facts {
+            Some(f) => match &f.egress.route {
+                facts::RouteFacts::Present(a) => Some(a.clone()),
+                _ => None,
+            },
+            None => None,
+        };
+        self.title = match &adapter {
+            Some(a) => a
+                .alias
+                .clone()
+                .filter(|alias| !alias.is_empty())
+                .unwrap_or_else(|| route_kind_text(a.kind).to_string()),
+            None => match self.facts.as_ref().map(|f| &f.egress.route) {
+                Some(facts::RouteFacts::Absent) => "无出口".to_string(),
+                _ => "未知".to_string(),
+            },
+        };
+        let v = &self.view;
+        self.state = v.egress.text().to_string();
+        self.wifi = v.wifi.text().to_string();
+        self.wifi_ok = v.wifi.is_connected();
+        self.foot_proxy = v.accelerator.text();
+        self.proxy_tone = tone_of(v.accelerator.tone());
+        self.detail_proxy = v
+            .probe_detail
+            .clone()
+            .unwrap_or_else(|| v.accelerator.text());
+        self.detail_tone = tone_of(v.accelerator.tone());
+        self.latency = v.last_proxy_ok_ms.map(f64::from);
+        self.link_mbps = adapter.and_then(|a| a.link_bps.map(|bps| bps as f64 / 1.0e6));
+        self.down = (
+            v.down.text.clone(),
+            v.down
+                .unit
+                .map(|unit| unit.as_str().to_string())
+                .unwrap_or_default(),
+        );
+        self.up = (
+            v.up.text.clone(),
+            v.up.unit
+                .map(|unit| unit.as_str().to_string())
+                .unwrap_or_default(),
+        );
+        self.sync_history();
+    }
+
+    fn sync_history(&mut self) {
+        self.hist = [0.0; HIST];
+        self.up_hist = [0.0; HIST];
+        let down = self.view.history.down();
+        let up = self.view.history.up();
+        let dn = down.len().min(HIST);
+        if dn > 0 {
+            self.hist[HIST - dn..].copy_from_slice(&down[down.len() - dn..]);
+        }
+        let un = up.len().min(HIST);
+        if un > 0 {
+            self.up_hist[HIST - un..].copy_from_slice(&up[up.len() - un..]);
+        }
+    }
+
+    fn detail_cells(&self) -> [card::DetailRow; 5] {
+        let (latency, latency_tone) = self.latency_cell();
+        [
+            card::DetailRow {
+                label: "延迟",
+                value: latency,
+                tone: latency_tone,
+                span2: false,
+            },
+            card::DetailRow {
+                label: "峰值",
+                value: self.peak_cell(),
+                tone: card::Tone::Normal,
+                span2: false,
+            },
+            card::DetailRow {
+                label: "链路",
+                value: self.link_cell(),
+                tone: card::Tone::Normal,
+                span2: false,
+            },
+            card::DetailRow {
+                label: "SSID",
+                value: self.ssid_cell(),
+                tone: card::Tone::Normal,
+                span2: false,
+            },
+            card::DetailRow {
+                label: "代理",
+                value: self.detail_proxy.clone(),
+                tone: self.detail_tone,
+                span2: true,
+            },
+        ]
+    }
+
+    fn latency_cell(&self) -> (String, card::Tone) {
+        latency_text(&self.view)
+    }
+
+    fn peak_cell(&self) -> String {
+        self.view
+            .peak_down
+            .map(|bps| {
+                let (number, unit) = card::format_rate(bps);
+                format!("{number} {unit}")
+            })
+            .unwrap_or_else(|| "—".to_string())
+    }
+
+    fn link_cell(&self) -> String {
+        let route_absent = matches!(
+            self.facts.as_ref().map(|f| &f.egress.route),
+            Some(facts::RouteFacts::Absent)
+        );
+        if route_absent && self.facts.as_ref().and_then(|f| f.egress.route_v6) == Some(true) {
+            return "仅 IPv6".to_string();
+        }
+        if self.view.wifi.is_connected() {
+            if let Some(summary) = self.facts.as_ref().and_then(|f| wifi_summary(&f.wifi)) {
+                return summary;
+            }
+        }
+        match self.link_mbps {
+            Some(mbps) => format!("{mbps:.0} Mbps"),
+            None => "—".to_string(),
+        }
+    }
+
+    fn ssid_cell(&self) -> String {
+        self.facts
+            .as_ref()
+            .and_then(|f| f.wifi.ssid.clone())
+            .unwrap_or_else(|| "—".to_string())
+    }
+
     fn content_key(&self) -> String {
         use std::fmt::Write as _;
         // 胶囊只显示下行/上行；标题/曲线/代理都不可见，别为看不见的内容重绘。
         if self.current_mode() == mode::UiMode::Island {
             return format!(
-                "i|{} {}|{} {}",
-                self.down.0, self.down.1, self.up.0, self.up.1
+                "i|{:?}|{}|{} {}|{} {}",
+                self.view.egress,
+                self.dot_unknown(),
+                self.down.0,
+                self.down.1,
+                self.up.0,
+                self.up.1
             );
         }
         let mut k = String::new();
@@ -1052,7 +1357,7 @@ impl App {
             k,
             "{}|{}|{} {}|{} {}|{}|{}|{}|{:?}|{}|{:?}|{:?}|{:?}|{}",
             self.title,
-            self.state,
+            self.display_state(),
             self.down.0,
             self.down.1,
             self.up.0,
@@ -1067,6 +1372,9 @@ impl App {
             self.link_mbps,
             self.hover
         );
+        for cell in self.detail_cells() {
+            let _ = write!(k, "|{}={:?}", cell.value, cell.tone);
+        }
         for v in self.hist.iter() {
             let _ = write!(k, ",{v:.0}");
         }
@@ -1075,52 +1383,6 @@ impl App {
             let _ = write!(k, ",{v:.0}");
         }
         k
-    }
-
-    fn apply(&mut self, s: &netmon::Sample) {
-        let primary = s.ifaces.iter().find(|i| Some(i.id) == s.primary_id);
-        self.title = match primary {
-            Some(i) => i.alias.clone(),
-            None => "无网络".to_string(),
-        };
-        self.state = if primary.is_some() {
-            "已连接"
-        } else {
-            "无网络"
-        }
-        .to_string();
-        self.link_mbps = primary.and_then(|i| i.link_mbps);
-        match s.ifaces.iter().find(|i| i.kind == "wifi") {
-            None => {
-                self.wifi = "无".to_string();
-                self.wifi_ok = false;
-            }
-            Some(i) if i.state == "up" => {
-                self.wifi = "已连接".to_string();
-                self.wifi_ok = true;
-            }
-            Some(_) => {
-                self.wifi = "未连接".to_string();
-                self.wifi_ok = false;
-            }
-        }
-        self.hist.rotate_left(1);
-        self.hist[HIST - 1] = s.total_down;
-        self.up_hist.rotate_left(1);
-        self.up_hist[HIST - 1] = s.total_up;
-        // 数字弹簧（P3-7）：胶囊态直接改文字，展开态 1% 阈值起摆。
-        self.rate_down = s.total_down;
-        self.rate_up = s.total_up;
-        let now = self.num_t0.elapsed().as_secs_f64() * 1000.0;
-        let island = self.current_mode() == mode::UiMode::Island;
-        if self
-            .numbers
-            .on_sample(s.total_down, s.total_up, island, now)
-        {
-            self.sync_num_timer();
-        } else if !self.numbers.running() {
-            self.apply_number_values();
-        }
     }
 
     /// 把弹簧当前值写进显示字符串（`Math.max(0, x)` 已在 values() 里钳过）。
@@ -1172,15 +1434,108 @@ impl App {
     // ---- T6 系统集成 ----------------------------------------------------
 
     /// 托盘菜单选中一项后的动作（菜单已经关掉，可以安全持 APP 借用）。
-    fn on_menu_action(&mut self, action: menu::MenuAction) {
+    fn on_menu_action(&mut self, action: menu::MenuAction) -> Option<menu::MenuAction> {
         match action {
             menu::MenuAction::ToggleVisible => self.toggle_visible(),
             menu::MenuAction::ToggleLock => self.toggle_lock(),
+            menu::MenuAction::TogglePinExpanded => self.toggle_pin_expanded(),
             menu::MenuAction::ToggleAutostart => self.toggle_autostart(),
-            menu::MenuAction::Quit => unsafe {
-                let _ = DestroyWindow(self.hwnd);
-            },
+            menu::MenuAction::ResetPosition => self.reset_position(),
+            menu::MenuAction::SetAnchor(anchor) => self.set_anchor(anchor),
+            menu::MenuAction::SetTheme(theme) => self.set_theme(theme),
+            menu::MenuAction::ToggleProbe => self.toggle_probe(|p| p.enabled = !p.enabled),
+            menu::MenuAction::ToggleProbeOnBattery => {
+                self.toggle_probe(|p| p.allow_on_battery = !p.allow_on_battery)
+            }
+            menu::MenuAction::ToggleProbeOnMetered => {
+                self.toggle_probe(|p| p.allow_metered = !p.allow_metered)
+            }
+            menu::MenuAction::About | menu::MenuAction::OpenLogs | menu::MenuAction::Quit => {
+                return Some(action);
+            }
         }
+        None
+    }
+
+    fn toggle_pin_expanded(&mut self) {
+        self.cfg.pin_expanded = !self.cfg.pin_expanded;
+        PIN_EXPANDED.store(self.cfg.pin_expanded as u8, Ordering::Relaxed);
+        log_line(&format!("pin_expanded={}", self.cfg.pin_expanded));
+        self.save_config();
+    }
+
+    fn reset_position(&mut self) {
+        let displays = geometry_displays();
+        self.layout.home = mode::default_home(primary_work(&displays), self.scale);
+        self.cfg.position = config::Position::default();
+        let mode_now = self.effective_mode();
+        if self.visible {
+            if let Some(target) = self.target_of(mode_now) {
+                anim::animate_to(target, mode::motion_for(mode_now));
+            }
+        }
+        log_line(&format!("reset position home={:?}", self.layout.home));
+        self.save_config();
+    }
+
+    fn set_anchor(&mut self, anchor: menu::Anchor) {
+        let next = config_anchor(anchor);
+        self.cfg.anchor = next;
+        self.cfg.island.anchor = next;
+        self.cfg.island.monitor = None;
+        self.cfg.island.x = None;
+        self.cfg.island.y = None;
+        if let Ok(mut custom) = ISLAND_CUSTOM.lock() {
+            *custom = None;
+        }
+        if let Ok(mut work) = ISLAND_CUSTOM_WORK.lock() {
+            *work = None;
+        }
+        CFG_ANCHOR.store(anchor_code(geometry_anchor(next)), Ordering::Relaxed);
+        log_line(&format!("anchor={}", anchor.label()));
+        self.save_config();
+    }
+
+    fn set_theme(&mut self, theme: menu::Theme) {
+        self.cfg.theme = config_theme(theme);
+        self.apply_theme();
+        log_line(&format!("theme={}", theme.label()));
+        self.save_config();
+        if self.visible {
+            self.repaint();
+            let r = *PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
+            self.present_rect(r);
+        }
+    }
+
+    fn toggle_probe(&mut self, toggle: impl FnOnce(&mut config::ProbeConfig)) {
+        toggle(&mut self.cfg.probe);
+        self.push_settings();
+        log_line(&format!(
+            "probe enabled={} battery_pause={} metered_pause={}",
+            self.cfg.probe.enabled, !self.cfg.probe.allow_on_battery, !self.cfg.probe.allow_metered
+        ));
+        self.save_config();
+    }
+
+    fn settings_snapshot(&self) -> facts::UserSettings {
+        self.settings
+            .lock()
+            .map(|settings| settings.clone())
+            .unwrap_or_default()
+    }
+
+    fn push_settings(&self) {
+        if let Ok(mut guard) = self.settings.lock() {
+            *guard = settings_of(&self.cfg);
+        }
+    }
+
+    fn apply_theme(&self) {
+        self.ui.renderer.set_theme(island::IslandTheme::from_choice(
+            facts::SystemTheme::Unknown,
+            theme_choice(self.cfg.theme),
+        ));
     }
 
     /// 第二实例唤起：显示自己并按当前形态重新落位（不改变三态决策）。
@@ -1196,7 +1551,7 @@ impl App {
             MODE.store(mode::mode_code(m), Ordering::Relaxed);
             self.apply_mode(m);
         }
-        if let Some(target) = self.layout.target(m) {
+        if let Some(target) = self.target_of(m) {
             // 只做置顶与非激活显示：用户按了第二次，应当看到窗口。
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNA);
@@ -1273,16 +1628,19 @@ impl App {
         if on {
             self.hover = false;
             self.hover_anim.reset();
+            self.hover_gate = input::HoverGate::new();
+            self.kill_hover_intent();
             self.set_hot(false);
             self.drag = None;
-            self.press = None;
+            self.gestures.capture_lost();
+            DRAGGING.store(0, Ordering::Relaxed);
         }
     }
 
     /// 托盘「开机自启」：写/删 HKCU Run 并同步勾选态与 config.json。
     fn toggle_autostart(&mut self) {
         let next = !self.autostart_on;
-        let ok = autostart::set_enabled(next);
+        let ok = autostart::set_enabled(next, &exe_path());
         if ok {
             self.autostart_on = next;
             log_line(&format!("autostart={next}"));
@@ -1294,7 +1652,20 @@ impl App {
 
     /// 托盘菜单内容（结构与现版一致，见 `menu.rs`）。
     fn menu_items(&self) -> Vec<menu::Item> {
-        menu::items(self.hotkey, self.autostart_on)
+        let settings = self.settings_snapshot();
+        let state = menu::State {
+            visible: self.visible,
+            locked: self.locked.is_on(),
+            pin_expanded: self.cfg.pin_expanded,
+            autostart: self.autostart_on,
+            probe_enabled: self.cfg.probe.enabled,
+            probe_paused_on_battery: !settings.probe.allow_on_battery,
+            probe_paused_on_metered: !settings.probe.allow_on_metered,
+            anchor: menu_anchor(self.cfg.island.anchor),
+            theme: menu_theme(self.cfg.theme),
+            hotkey: self.hotkey,
+        };
+        menu::items(&state)
     }
 
     /// 把当前状态写回 config.json（与 WebView 版字段/排版互通）。
@@ -1302,28 +1673,34 @@ impl App {
     /// `autostart` 与现版一致：只有托盘菜单点过才改写，其余时候保留文件里的
     /// 原值——否则用户手工编辑的 `autostart: false` 会被注册表状态覆盖。
     fn save_config(&mut self) {
-        let old = config::load();
-        let pos = self.expanded_home();
-        let cfg = config::Config {
-            x: pos.map(|p| p.0).or(old.x),
-            y: pos.map(|p| p.1).or(old.y),
-            locked: Some(self.locked.is_on()),
-            autostart: old.autostart,
-        };
-        config::save(&cfg);
+        if let Some(position) = self.save_position() {
+            self.cfg.position = position;
+        }
+        self.cfg.locked = Some(self.locked.is_on());
+        config::save(&self.cfg);
     }
 
     /// 托盘点了「开机自启」：把新状态显式写进 config.json。
     fn save_config_autostart(&mut self, on: bool) {
-        let old = config::load();
-        let pos = self.expanded_home();
-        let cfg = config::Config {
-            x: pos.map(|p| p.0).or(old.x),
-            y: pos.map(|p| p.1).or(old.y),
-            locked: Some(self.locked.is_on()),
-            autostart: Some(on),
-        };
-        config::save(&cfg);
+        self.cfg.autostart = Some(on);
+        self.save_config();
+    }
+
+    fn save_position(&self) -> Option<config::Position> {
+        let (x, y) = self.expanded_home()?;
+        let displays = geometry_displays();
+        let rect = anim::Rect::new(x, y, self.ui.w, self.ui.h);
+        let monitor = displays
+            .overlapping(rect)
+            .or_else(|| displays.at_point(x, y))?;
+        let placement =
+            geometry::Placement::from_rect(&monitor.device, monitor.work, monitor.dpi, rect);
+        Some(config::Position {
+            monitor: Some(monitor.device.clone()),
+            x: Some(placement.x.round() as i32),
+            y: Some(placement.y.round() as i32),
+            unit: config::Unit::Dip,
+        })
     }
 
     /// 只在"展开且落定"时把当前矩形当作桌面锚点（对照 remember_expanded_pos）。
@@ -1335,6 +1712,194 @@ impl App {
         let want = self.layout.card();
         let settled = (r.w - want.w).abs() <= 2 && (r.h - want.h).abs() <= 2;
         settled.then_some((r.x, r.y))
+    }
+
+    fn save_config_with_position(&mut self, position: config::Position) {
+        self.cfg.position = position;
+        self.cfg.locked = Some(self.locked.is_on());
+        config::save(&self.cfg);
+    }
+
+    fn maybe_show_hint(&mut self) {
+        if self.cfg.seen_gesture_hint || !self.visible || self.morph.is_some() {
+            return;
+        }
+        if self.current_mode() != mode::UiMode::Expanded || self.hint_active() {
+            return;
+        }
+        if self.locked.is_on() {
+            return;
+        }
+        self.hint_until = Some(Instant::now() + Duration::from_millis(HINT_MS));
+        self.cfg.seen_gesture_hint = true;
+        self.save_config();
+        log_line("gesture hint shown");
+    }
+
+    fn on_capture_lost(&mut self) {
+        DRAGGING.store(0, Ordering::Relaxed);
+        if self.drag.is_none() && !self.gestures.pressed() {
+            return;
+        }
+        self.drag = None;
+        self.gestures.capture_lost();
+        self.kill_hover_intent();
+        if self.active {
+            self.active = false;
+            if self.visible && self.morph.is_none() {
+                self.repaint();
+                let r = *PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
+                self.present_rect(r);
+            }
+        }
+    }
+
+    fn end_card_drag(&mut self) {
+        let cur = *PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
+        let displays = geometry_displays();
+        let monitor = displays
+            .overlapping(cur)
+            .or_else(|| displays.at_point(cur.x, cur.y))
+            .or_else(|| displays.at_point(cur.x + cur.w / 2, cur.y + cur.h / 2))
+            .or_else(|| displays.primary());
+        let Some(monitor) = monitor else {
+            return;
+        };
+        let settled = settle_rect(cur, monitor.work, self.scale, self.cfg.snap);
+        self.layout.home = (settled.x, settled.y);
+        let placement =
+            geometry::Placement::from_rect(&monitor.device, monitor.work, monitor.dpi, settled);
+        self.save_config_with_position(config::Position {
+            monitor: Some(monitor.device.clone()),
+            x: Some(placement.x.round() as i32),
+            y: Some(placement.y.round() as i32),
+            unit: config::Unit::Dip,
+        });
+        anim::animate_to(settled, anim::Motion::new(0.16, 1.0));
+        log_line(&format!("drag card settle={:?}", (settled.x, settled.y)));
+    }
+
+    fn end_island_drag(&mut self) {
+        let cur = *PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
+        let displays = geometry_displays();
+        let monitor = displays
+            .overlapping(cur)
+            .or_else(|| displays.at_point(cur.x + cur.w / 2, cur.y + cur.h / 2))
+            .or_else(|| displays.at_point(cur.x, cur.y))
+            .or_else(|| displays.primary());
+        let Some(monitor) = monitor else {
+            return;
+        };
+        let base_w = (mode::ISLAND_W * self.scale as f64).round() as i32;
+        let base_h = (mode::ISLAND_H * self.scale as f64).round() as i32;
+        let base = anim::Rect::new(cur.x + (cur.w - base_w) / 2, cur.y, base_w, base_h);
+        let settled = settle_rect(base, monitor.work, self.scale, self.cfg.snap);
+        let dip = custom_dip(settled, monitor.work, self.scale);
+        self.cfg.island.anchor = config::Anchor::Custom;
+        self.cfg.island.monitor = Some(monitor.device.clone());
+        self.cfg.island.x = Some(dip.0.round() as i32);
+        self.cfg.island.y = Some(dip.1.round() as i32);
+        self.cfg.anchor = config::Anchor::Custom;
+        CFG_ANCHOR.store(anchor_code(geometry::Anchor::Custom), Ordering::Relaxed);
+        log_line("anchor=custom");
+        if let Ok(mut custom) = ISLAND_CUSTOM.lock() {
+            *custom = Some((
+                f64::from(self.cfg.island.x.unwrap_or(0)),
+                f64::from(self.cfg.island.y.unwrap_or(0)),
+            ));
+        }
+        if let Ok(mut work) = ISLAND_CUSTOM_WORK.lock() {
+            *work = Some(monitor.work);
+        }
+        if let Ok(mut anchor) = ISLAND_BASE.lock() {
+            *anchor = Some((settled.x, settled.y));
+        }
+        self.layout.island_pos = Some((settled.x, settled.y));
+        self.save_config();
+        if self.visible {
+            if let Some(target) = self.target_of(mode::UiMode::Island) {
+                anim::animate_to(target, anim::Motion::new(0.16, 1.0));
+            }
+        }
+        log_line(&format!(
+            "drag island dip={:?}",
+            (self.cfg.island.x, self.cfg.island.y)
+        ));
+    }
+
+    fn on_displays_changed(&mut self) {
+        self.layout.screen = screen_rect();
+        DISPLAYS_DIRTY.store(1, Ordering::Relaxed);
+        let displays = geometry_displays();
+        let presented = *PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
+        let monitor = displays
+            .overlapping(presented)
+            .or_else(|| displays.at_point(presented.x, presented.y))
+            .or_else(|| displays.primary());
+        let Some(monitor) = monitor else {
+            return;
+        };
+        let clamped = geometry::clamp_into(presented, monitor.work);
+        let island_mode = self.effective_mode() == mode::UiMode::Island;
+        let base_w = (mode::ISLAND_W * self.scale as f64).round() as i32;
+        let base_h = (mode::ISLAND_H * self.scale as f64).round() as i32;
+        let base = if island_mode {
+            anim::Rect::new(
+                clamped.x + (clamped.w - base_w) / 2,
+                clamped.y,
+                base_w,
+                base_h,
+            )
+        } else {
+            clamped
+        };
+        if island_mode && self.cfg.island.anchor == config::Anchor::Custom {
+            if let Ok(mut work) = ISLAND_CUSTOM_WORK.lock() {
+                *work = Some(monitor.work);
+            }
+            self.cfg.island.monitor = Some(monitor.device.clone());
+            let dip = custom_dip(base, monitor.work, self.scale);
+            if let Ok(mut custom) = ISLAND_CUSTOM.lock() {
+                *custom = Some((dip.0.round(), dip.1.round()));
+            }
+            self.cfg.island.x = Some(dip.0.round() as i32);
+            self.cfg.island.y = Some(dip.1.round() as i32);
+        }
+        if clamped == presented {
+            self.save_config();
+            return;
+        }
+        if island_mode {
+            if let Ok(mut anchor) = ISLAND_BASE.lock() {
+                *anchor = Some((base.x, base.y));
+            }
+            self.layout.island_pos = Some((base.x, base.y));
+        } else {
+            self.layout.home = (clamped.x, clamped.y);
+            let placement =
+                geometry::Placement::from_rect(&monitor.device, monitor.work, monitor.dpi, clamped);
+            self.cfg.position = config::Position {
+                monitor: Some(monitor.device.clone()),
+                x: Some(placement.x.round() as i32),
+                y: Some(placement.y.round() as i32),
+                unit: config::Unit::Dip,
+            };
+        }
+        anim::snap_to(clamped);
+        if self.visible && self.morph.is_none() {
+            self.repaint();
+            self.present_rect(clamped);
+        }
+        self.save_config();
+        log_line(&format!(
+            "displays changed work={:?}",
+            (
+                monitor.work.x,
+                monitor.work.y,
+                monitor.work.w,
+                monitor.work.h
+            )
+        ));
     }
 
     /// WM_DPICHANGED（P4-5）：换屏后 DPI 变了 → 作废屏幕 DC 缓存、按新缩放
@@ -1352,17 +1917,20 @@ impl App {
         // 锚点按新缩放重新钳进屏幕，别把卡片留在屏外。
         let card_w = (mode::CARD_W * scale as f64).round() as i32;
         let card_h = (mode::CARD_H * scale as f64).round() as i32;
-        let home = (
-            self.layout
-                .home
-                .0
-                .clamp(screen.x, (screen.x + screen.w - card_w).max(screen.x)),
-            self.layout
-                .home
-                .1
-                .clamp(screen.y, (screen.y + screen.h - card_h).max(screen.y)),
-        );
+        let displays = geometry_displays();
+        let current = anim::Rect::new(self.layout.home.0, self.layout.home.1, card_w, card_h);
+        let home = displays
+            .overlapping(current)
+            .or_else(|| displays.at_point(current.x, current.y))
+            .or_else(|| displays.primary())
+            .map(|monitor| {
+                let rect = geometry::clamp_into(current, monitor.work);
+                (rect.x, rect.y)
+            })
+            .unwrap_or(self.layout.home);
         self.scale = scale;
+        self.thresholds = input::Thresholds::system(scale);
+        self.gestures.set_thresholds(self.thresholds);
         self.layout = mode::Layout {
             scale,
             screen,
@@ -1374,7 +1942,14 @@ impl App {
         // 画布与字号都按 scale 生成，必须整块重建（Renderer 里的 DWrite
         // format 尺寸在构造时定死，改不了）。
         let mode_now = self.effective_mode();
-        let target = self.layout.target(mode_now).unwrap_or(self.layout.card());
+        let drag_rect = *PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
+        let dragging = self.drag.is_some();
+        let sized = self.target_of(mode_now).unwrap_or(self.layout.card());
+        let target = if dragging {
+            anim::Rect::new(drag_rect.x, drag_rect.y, sized.w, sized.h)
+        } else {
+            sized
+        };
         self.stop_morph();
         self.shapes = None;
         self.ensure_ui(target);
@@ -1382,9 +1957,11 @@ impl App {
             self.repaint();
             self.present_rect(target);
         }
-        anim::snap_to(target);
-        if let Ok(mut g) = PRESENTED.lock() {
-            *g = target;
+        if !dragging {
+            anim::snap_to(target);
+            if let Ok(mut g) = PRESENTED.lock() {
+                *g = target;
+            }
         }
         log_line(&format!(
             "dpi {new_dpi} scale {scale} home={home:?} screen={}x{}",
@@ -1401,31 +1978,482 @@ impl App {
     }
 }
 
-/// 把 probe 载荷归一化成卡片要显示的代理状态（纯映射，文案在 card.rs）。
-fn proxy_status(p: Option<&probe::ProbePayload>) -> card::ProxyStatus<'_> {
-    let Some(p) = p else {
-        return card::ProxyStatus::Off;
-    };
-    if let Some(a) = p.proxy.accelerating.first() {
-        return card::ProxyStatus::Accelerating(a);
+fn startup_warmup_ms(silent: bool, start_delay_sec: u32) -> u64 {
+    1600 + if silent {
+        u64::from(start_delay_sec) * 1000
+    } else {
+        0
     }
-    if let Some(via) = &p.via {
-        if via.ok {
-            if let Some(ms) = via.ms {
-                return card::ProxyStatus::Via(ms);
-            }
+}
+
+fn probe_log_key(view: &view::ViewState) -> String {
+    let kind = match &view.accelerator {
+        view::AcceleratorState::HostsResidue => "hosts-residue".to_string(),
+        view::AcceleratorState::AcceleratingUnverified => "accelerating-unverified".to_string(),
+        view::AcceleratorState::Accelerating(name) => format!("accelerating:{name}"),
+        view::AcceleratorState::ProxyBlocked => "proxy-blocked".to_string(),
+        view::AcceleratorState::ProxyOk(_) => "proxy-ok".to_string(),
+        view::AcceleratorState::NotAccelerating(name) => format!("not-accelerating:{name}"),
+        view::AcceleratorState::ProxyConfiguredNoEndpoint => "proxy-no-endpoint".to_string(),
+        view::AcceleratorState::Paused => "paused".to_string(),
+        view::AcceleratorState::Stale(_) => "stale".to_string(),
+        view::AcceleratorState::Off => "off".to_string(),
+    };
+    let error = view
+        .probe_error
+        .map(|error| format!("{error:?}"))
+        .unwrap_or_default();
+    let detail = match &view.accelerator {
+        view::AcceleratorState::HostsResidue
+        | view::AcceleratorState::AcceleratingUnverified
+        | view::AcceleratorState::NotAccelerating(_)
+        | view::AcceleratorState::ProxyConfiguredNoEndpoint
+        | view::AcceleratorState::Paused => view.probe_detail.clone().unwrap_or_default(),
+        _ => String::new(),
+    };
+    format!("{kind}|{error}|{detail}")
+}
+
+fn latency_text(view: &view::ViewState) -> (String, card::Tone) {
+    match &view.accelerator {
+        view::AcceleratorState::ProxyOk(ms) => (format!("{ms} ms"), card::Tone::Normal),
+        view::AcceleratorState::ProxyBlocked => match view.last_proxy_ok_ms {
+            Some(ms) => (format!("{ms} ms（过期）"), card::Tone::Warn),
+            None => ("不通".to_string(), card::Tone::Error),
+        },
+        view::AcceleratorState::Stale(ms) => (format!("{ms} ms（过期）"), card::Tone::Warn),
+        view::AcceleratorState::Paused => ("暂停".to_string(), card::Tone::Warn),
+        _ => ("—".to_string(), card::Tone::Normal),
+    }
+}
+
+fn proxy_unknown(facts: Option<&facts::SystemFacts>) -> bool {
+    match facts {
+        None => true,
+        Some(f) => {
+            f.proxy.listeners.is_none()
+                && f.proxy.accelerators.is_none()
+                && f.proxy.hosts_block.is_none()
         }
     }
-    if p.direct.error.as_deref() == Some("paused") {
-        return card::ProxyStatus::Paused;
+}
+
+fn tone_of(tone: view::Tone) -> card::Tone {
+    match tone {
+        view::Tone::Red => card::Tone::Error,
+        view::Tone::Amber => card::Tone::Warn,
+        view::Tone::Green | view::Tone::Orange | view::Tone::Grey => card::Tone::Normal,
     }
-    if p.proxy.port.is_some() {
-        return card::ProxyStatus::Blocked;
+}
+
+fn dot_of(state: &view::AcceleratorState) -> island::DotColor {
+    match state {
+        view::AcceleratorState::Accelerating(name) => island::dot_color(std::slice::from_ref(name)),
+        _ => island::dot_color(&[]),
     }
-    if let Some(a) = p.proxy.accelerators.first() {
-        return card::ProxyStatus::NotAccelerating(a);
+}
+
+fn wifi_summary(wifi: &facts::WifiFacts) -> Option<String> {
+    let signal = wifi.signal_percent?;
+    let band = match wifi.band {
+        Some(facts::Band::B2_4G) => "2.4G",
+        Some(facts::Band::B5G) => "5G",
+        Some(facts::Band::B6G) => "6G",
+        None => return Some(format!("{signal}%")),
+    };
+    Some(format!("{band} · {signal}%"))
+}
+
+fn route_kind_text(kind: facts::EgressKind) -> &'static str {
+    match kind {
+        facts::EgressKind::Dialup => "拨号连接",
+        facts::EgressKind::Wifi => "WLAN",
+        facts::EgressKind::Ethernet => "以太网",
+        facts::EgressKind::Tun => "TUN",
+        facts::EgressKind::Vpn => "VPN",
+        facts::EgressKind::Unknown => "网络",
     }
-    card::ProxyStatus::Off
+}
+
+fn menu_anchor(anchor: config::Anchor) -> menu::Anchor {
+    match anchor {
+        config::Anchor::TopCenter => menu::Anchor::TopCenter,
+        config::Anchor::TopRight => menu::Anchor::TopRight,
+        config::Anchor::BottomRight => menu::Anchor::BottomRight,
+        config::Anchor::Left => menu::Anchor::Left,
+        config::Anchor::Right => menu::Anchor::Right,
+        config::Anchor::Custom => menu::Anchor::BottomRight,
+    }
+}
+
+fn config_anchor(anchor: menu::Anchor) -> config::Anchor {
+    match anchor {
+        menu::Anchor::TopCenter => config::Anchor::TopCenter,
+        menu::Anchor::TopRight => config::Anchor::TopRight,
+        menu::Anchor::BottomRight => config::Anchor::BottomRight,
+        menu::Anchor::Left => config::Anchor::Left,
+        menu::Anchor::Right => config::Anchor::Right,
+    }
+}
+
+fn geometry_anchor(anchor: config::Anchor) -> geometry::Anchor {
+    match anchor {
+        config::Anchor::TopCenter => geometry::Anchor::TopCenter,
+        config::Anchor::TopRight => geometry::Anchor::TopRight,
+        config::Anchor::BottomRight => geometry::Anchor::BottomRight,
+        config::Anchor::Left => geometry::Anchor::Left,
+        config::Anchor::Right => geometry::Anchor::Right,
+        config::Anchor::Custom => geometry::Anchor::Custom,
+    }
+}
+
+fn anchor_code(anchor: geometry::Anchor) -> u8 {
+    match anchor {
+        geometry::Anchor::TopCenter => 0,
+        geometry::Anchor::TopRight => 1,
+        geometry::Anchor::BottomRight => 2,
+        geometry::Anchor::Left => 3,
+        geometry::Anchor::Right => 4,
+        geometry::Anchor::Custom => 5,
+    }
+}
+
+fn anchor_from_code(code: u8) -> geometry::Anchor {
+    match code {
+        0 => geometry::Anchor::TopCenter,
+        1 => geometry::Anchor::TopRight,
+        3 => geometry::Anchor::Left,
+        4 => geometry::Anchor::Right,
+        5 => geometry::Anchor::Custom,
+        _ => geometry::Anchor::BottomRight,
+    }
+}
+
+fn menu_theme(theme: config::Theme) -> menu::Theme {
+    match theme {
+        config::Theme::Auto => menu::Theme::Auto,
+        config::Theme::Light => menu::Theme::Light,
+        config::Theme::Dark => menu::Theme::Dark,
+    }
+}
+
+fn config_theme(theme: menu::Theme) -> config::Theme {
+    match theme {
+        menu::Theme::Auto => config::Theme::Auto,
+        menu::Theme::Light => config::Theme::Light,
+        menu::Theme::Dark => config::Theme::Dark,
+    }
+}
+
+fn theme_choice(theme: config::Theme) -> facts::ThemeChoice {
+    match theme {
+        config::Theme::Auto => facts::ThemeChoice::Auto,
+        config::Theme::Light => facts::ThemeChoice::Light,
+        config::Theme::Dark => facts::ThemeChoice::Dark,
+    }
+}
+
+fn facts_anchor(anchor: config::Anchor) -> facts::Anchor {
+    match anchor {
+        config::Anchor::TopCenter => facts::Anchor::TopCenter,
+        config::Anchor::TopRight => facts::Anchor::TopRight,
+        config::Anchor::BottomRight => facts::Anchor::BottomRight,
+        config::Anchor::Left => facts::Anchor::Left,
+        config::Anchor::Right => facts::Anchor::Right,
+        config::Anchor::Custom => facts::Anchor::Custom,
+    }
+}
+
+fn settings_of(cfg: &config::Config) -> facts::UserSettings {
+    facts::UserSettings {
+        anchor: facts_anchor(cfg.island.anchor),
+        theme: theme_choice(cfg.theme),
+        pin_expanded: cfg.pin_expanded,
+        probe: facts::ProbePolicy {
+            enabled: cfg.probe.enabled,
+            allow_on_battery: cfg.probe.allow_on_battery,
+            allow_on_metered: cfg.probe.allow_metered,
+            direct: cfg.probe.direct,
+            target: cfg.probe.target.clone(),
+            interval: Duration::from_secs(u64::from(cfg.probe.interval_sec)),
+            timeout: Duration::from_secs(5),
+        },
+    }
+}
+
+fn exe_path() -> String {
+    std::env::current_exe()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default()
+}
+
+fn log_dir() -> std::path::PathBuf {
+    obs::dir().unwrap_or_else(|| config::dir().join("logs"))
+}
+
+fn show_about(hwnd: HWND) {
+    let text = about_text();
+    let title = wide("关于 NetGlass");
+    let body = wide(&text);
+    unsafe {
+        let _ = MessageBoxW(
+            Some(hwnd),
+            PCWSTR(body.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+
+fn open_logs() {
+    let dir = log_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+}
+
+fn about_text() -> String {
+    format!(
+        "NetGlass v{}\n构建 {}\n构建日期 {}\n配置 {}\n日志 {}",
+        env!("CARGO_PKG_VERSION"),
+        env!("NETGLASS_BUILD_COMMIT"),
+        env!("NETGLASS_BUILD_DATE"),
+        config::path().display(),
+        log_dir().display()
+    )
+}
+
+fn rect_of(rect: windows::Win32::Foundation::RECT) -> anim::Rect {
+    anim::Rect::new(
+        rect.left,
+        rect.top,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+    )
+}
+
+fn geometry_displays() -> geometry::Displays {
+    geometry::Displays::new(
+        window::monitors()
+            .into_iter()
+            .map(|monitor| geometry::Monitor {
+                device: monitor.device,
+                bounds: rect_of(monitor.bounds),
+                work: rect_of(monitor.work),
+                dpi: monitor.dpi,
+                primary: monitor.primary,
+            })
+            .collect(),
+    )
+}
+
+fn display_infos(displays: &geometry::Displays) -> Vec<config::DisplayInfo> {
+    displays
+        .monitors
+        .iter()
+        .map(|monitor| config::DisplayInfo {
+            device: monitor.device.clone(),
+            bounds: (
+                monitor.bounds.x,
+                monitor.bounds.y,
+                monitor.bounds.w,
+                monitor.bounds.h,
+            ),
+            work: (
+                monitor.work.x,
+                monitor.work.y,
+                monitor.work.w,
+                monitor.work.h,
+            ),
+            dpi: monitor.dpi,
+            primary: monitor.primary,
+        })
+        .collect()
+}
+
+fn primary_work(displays: &geometry::Displays) -> anim::Rect {
+    displays
+        .primary()
+        .map(|monitor| monitor.work)
+        .unwrap_or_else(screen_rect)
+}
+
+fn home_from_config(
+    cfg: &config::Config,
+    displays: &geometry::Displays,
+    scale: f32,
+) -> Option<(i32, i32)> {
+    let (x, y) = (cfg.position.x?, cfg.position.y?);
+    let monitor = cfg
+        .position
+        .monitor
+        .as_deref()
+        .and_then(|device| displays.by_device(device))
+        .or_else(|| displays.primary())?;
+    let rect = match cfg.position.unit {
+        config::Unit::Dip => geometry::Placement {
+            device: monitor.device.clone(),
+            work: monitor.work,
+            dpi: monitor.dpi,
+            x: f64::from(x),
+            y: f64::from(y),
+            w: mode::CARD_W,
+            h: mode::CARD_H,
+        }
+        .resolve(displays, false),
+        config::Unit::Physical => {
+            let w = (mode::CARD_W * f64::from(scale)).round() as i32;
+            let h = (mode::CARD_H * f64::from(scale)).round() as i32;
+            geometry::clamp_into(anim::Rect::new(x, y, w, h), monitor.work)
+        }
+    };
+    Some((rect.x, rect.y))
+}
+
+fn island_dip(cfg: &config::Config) -> Option<(f64, f64)> {
+    let (x, y) = (cfg.island.x?, cfg.island.y?);
+    Some((f64::from(x), f64::from(y)))
+}
+
+fn island_monitor<'a>(
+    cfg: &config::Config,
+    displays: &'a geometry::Displays,
+) -> Option<&'a geometry::Monitor> {
+    cfg.island
+        .monitor
+        .as_deref()
+        .and_then(|device| displays.by_device(device))
+        .or_else(|| displays.primary())
+}
+
+fn island_work_for(displays: &geometry::Displays, device: Option<&str>) -> anim::Rect {
+    device
+        .and_then(|d| displays.by_device(d))
+        .or_else(|| displays.primary())
+        .map(|monitor| monitor.work)
+        .unwrap_or_else(screen_rect)
+}
+
+fn startup_monitor<'a>(
+    cfg: &config::Config,
+    displays: &'a geometry::Displays,
+) -> Option<&'a geometry::Monitor> {
+    cfg.position
+        .monitor
+        .as_deref()
+        .and_then(|device| displays.by_device(device))
+        .or_else(|| displays.primary())
+}
+
+fn startup_scale(cfg: &config::Config, displays: &geometry::Displays) -> f32 {
+    startup_monitor(cfg, displays)
+        .map(|monitor| monitor.scale())
+        .unwrap_or_else(window::dpi_scale)
+}
+
+fn hover_rate(entering: bool) -> f64 {
+    if entering {
+        fx::ENTER_MS / input::HOVER_ENTER_MS as f64
+    } else {
+        fx::LEAVE_MS / input::HOVER_LEAVE_MS as f64
+    }
+}
+
+fn settle_rect(rect: anim::Rect, work: anim::Rect, scale: f32, snap: bool) -> anim::Rect {
+    let clamped = geometry::clamp_into(rect, work);
+    if snap {
+        geometry::snap_into_work(clamped, work, scale)
+    } else {
+        clamped
+    }
+}
+
+fn custom_dip(rect: anim::Rect, work: anim::Rect, scale: f32) -> (f64, f64) {
+    (
+        f64::from(rect.x - work.x) / f64::from(scale),
+        f64::from(rect.y - work.y) / f64::from(scale),
+    )
+}
+
+fn client_area_animation_enabled() -> bool {
+    let mut on = windows::core::BOOL(0);
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut on as *mut _ as *mut std::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+    }
+    on.as_bool()
+}
+
+fn island_rect_now(
+    anchor: geometry::Anchor,
+    custom: Option<(f64, f64)>,
+    work: anim::Rect,
+    scale: f32,
+    fg: Option<geometry::Foreground>,
+) -> anim::Rect {
+    let size = geometry::SizeDip::new(mode::ISLAND_W, mode::ISLAND_H);
+    geometry::island_rect(anchor, custom, size, work, scale, fg)
+}
+
+fn fg_is_maximized(fg: HWND) -> bool {
+    if fg.is_invalid() {
+        return false;
+    }
+    let style = unsafe { GetWindowLongW(fg, GWL_STYLE) } as u32;
+    style & WS_MAXIMIZE.0 != 0
+}
+
+fn reassert_topmost(raw: isize) {
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut std::ffi::c_void);
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return;
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+static CFG_ANCHOR: AtomicU8 = AtomicU8::new(2);
+static PIN_EXPANDED: AtomicU8 = AtomicU8::new(0);
+static ISLAND_BASE: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+static ISLAND_CUSTOM: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+static ISLAND_CUSTOM_WORK: Mutex<Option<anim::Rect>> = Mutex::new(None);
+static DISPLAYS_DIRTY: AtomicU8 = AtomicU8::new(0);
+static DRAGGING: AtomicU8 = AtomicU8::new(0);
+
+#[derive(Default)]
+struct ProbeShared {
+    context: Option<probe::ProbeContext>,
+    outcome: Option<facts::ProbeOutcome>,
+    direct: Option<facts::ProbeOutcome>,
+}
+
+fn path_probe(
+    context: &probe::ProbeContext,
+    policy: &facts::ProbePolicy,
+) -> Option<facts::ProbeOutcome> {
+    let port = context.proxy_port?;
+    Some(probe::probe_proxy(
+        port,
+        probe::protocol_for_port(port),
+        &policy.target,
+        443,
+        policy.timeout,
+    ))
 }
 
 thread_local! {
@@ -1448,17 +2476,42 @@ fn show_tray_menu(pt: POINT) {
     let Some(items) = items else {
         return;
     };
-    let action = TRAY.with(|t| {
-        t.borrow()
-            .as_ref()
-            .and_then(|tray| tray.show_menu(&items, pt))
+    let owner = TRAY
+        .with(|t| t.borrow().as_ref().map(|tray| tray.menu_owner()))
+        .or_else(|| APP.with(|a| a.borrow().as_ref().map(|app| app.hwnd)));
+    let Some(owner) = owner else {
+        return;
+    };
+    let Some(action) = tray::show_menu_at(owner, &items, pt) else {
+        return;
+    };
+    let deferred = APP.with(|a| {
+        a.borrow_mut()
+            .as_mut()
+            .and_then(|app| app.on_menu_action(action))
     });
-    if let Some(action) = action {
-        APP.with(|a| {
-            if let Some(app) = a.borrow_mut().as_mut() {
-                app.on_menu_action(action);
+    match deferred {
+        Some(menu::MenuAction::About) => {
+            let hwnd = APP.with(|a| a.borrow().as_ref().map(|app| app.hwnd));
+            if let Some(hwnd) = hwnd {
+                show_about(hwnd);
             }
-        });
+        }
+        Some(menu::MenuAction::OpenLogs) => open_logs(),
+        Some(menu::MenuAction::Quit) => {
+            let hwnd = APP.with(|a| {
+                a.borrow_mut().as_mut().map(|app| {
+                    app.save_config();
+                    app.hwnd
+                })
+            });
+            if let Some(hwnd) = hwnd {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1468,6 +2521,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         APP.with(|a| {
             if let Some(app) = a.borrow_mut().as_mut() {
                 app.wake_from_second_instance();
+            }
+        });
+        return LRESULT(0);
+    }
+    if msg == tray::taskbar_created_message() && msg != 0 {
+        TRAY.with(|t| {
+            if let Some(tray) = t.borrow_mut().as_mut() {
+                tray.on_taskbar_created();
+                if !tray.added() {
+                    if let Some(h) =
+                        hotkey::register(hwnd, hotkey::FALLBACK_ID, &hotkey::FALLBACK_CANDIDATES)
+                    {
+                        log_line(&format!("tray: fallback menu hotkey {} armed", h.label));
+                    }
+                }
             }
         });
         return LRESULT(0);
@@ -1508,11 +2576,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_HOTKEY => {
-            APP.with(|a| {
-                if let Some(app) = a.borrow_mut().as_mut() {
-                    app.toggle_lock();
-                }
-            });
+            if wp.0 as i32 == hotkey::FALLBACK_ID {
+                show_tray_menu(window::cursor_pos());
+            } else {
+                APP.with(|a| {
+                    if let Some(app) = a.borrow_mut().as_mut() {
+                        app.toggle_lock();
+                    }
+                });
+            }
             LRESULT(0)
         }
         WM_DPICHANGED => {
@@ -1595,6 +2667,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         app.on_morph_timer();
                     }
                 });
+            } else if wp.0 == TIMER_HOVER_INTENT {
+                APP.with(|a| {
+                    if let Some(app) = a.borrow_mut().as_mut() {
+                        app.on_hover_intent();
+                    }
+                });
             }
             LRESULT(0)
         }
@@ -1604,17 +2682,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if let Some((start, wx, wy)) = app.drag {
                         let c = window::cursor_pos();
                         // 自绘拖动：按下即跟随（不用 HTCAPTION，双击不会最大化）
-                        if input::is_drag((start.x, start.y), (c.x, c.y)) {
-                            app.press_moved = true;
+                        if app.gestures.moved(c.x, c.y) {
+                            let r = anim::Rect::new(
+                                wx + (c.x - start.x),
+                                wy + (c.y - start.y),
+                                app.ui.w,
+                                app.ui.h,
+                            );
+                            app.present_rect(r);
                         }
-                        let r = anim::Rect::new(
-                            wx + (c.x - start.x),
-                            wy + (c.y - start.y),
-                            app.ui.w,
-                            app.ui.h,
-                        );
-                        app.present_rect(r);
-                    } else if !app.hover {
+                    } else {
                         let mut tme = TRACKMOUSEEVENT {
                             cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                             dwFlags: TME_LEAVE,
@@ -1622,7 +2699,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             dwHoverTime: 0,
                         };
                         let _ = TrackMouseEvent(&mut tme);
-                        app.set_hover(true);
+                        let c = window::cursor_pos();
+                        if app.over_shape(c.x, c.y) {
+                            let now = app.gesture_ms();
+                            if app.hover_gate.pointer(true, now) {
+                                app.set_hover(true);
+                            } else if !app.hover {
+                                app.arm_hover_intent();
+                            }
+                        } else {
+                            app.hover_gate.pointer(false, app.gesture_ms());
+                            if app.hover {
+                                app.set_hover(false);
+                            }
+                        }
                     }
                 }
             });
@@ -1631,6 +2721,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSELEAVE => {
             APP.with(|a| {
                 if let Some(app) = a.borrow_mut().as_mut() {
+                    app.kill_hover_intent();
+                    app.hover_gate.pointer(false, app.gesture_ms());
                     if app.hover {
                         app.set_hover(false);
                     }
@@ -1638,16 +2730,36 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             });
             LRESULT(0)
         }
+        WM_CAPTURECHANGED => {
+            let _ = ReleaseCapture();
+            APP.with(|a| {
+                if let Some(app) = a.borrow_mut().as_mut() {
+                    app.on_capture_lost();
+                }
+            });
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
+            let mut grab = false;
             APP.with(|a| {
                 if let Some(app) = a.borrow_mut().as_mut() {
                     let c = window::cursor_pos();
+                    if app.drag.is_some() {
+                        return;
+                    }
+                    if app.effective_mode() == mode::UiMode::Island && !app.over_shape(c.x, c.y) {
+                        return;
+                    }
                     let cur = *PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
+                    let now = app.gesture_ms();
+                    app.kill_hover_intent();
                     app.drag = Some((c, cur.x, cur.y));
-                    app.press = Some((c, cur.x, cur.y));
-                    app.press_moved = false;
-                    SetCapture(hwnd);
-                    if app.current_mode() == mode::UiMode::Island && !app.active {
+                    app.drag_mode = app.effective_mode();
+                    app.gestures.down(c.x, c.y, now);
+                    DRAGGING.store(1, Ordering::Relaxed);
+                    anim::snap_to(cur);
+                    grab = true;
+                    if app.drag_mode == mode::UiMode::Island && !app.active {
                         app.active = true;
                         app.repaint();
                         let r = *PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1655,26 +2767,37 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 }
             });
+            if grab {
+                SetCapture(hwnd);
+            }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             APP.with(|a| {
                 if let Some(app) = a.borrow_mut().as_mut() {
-                    app.drag = None;
+                    let c = window::cursor_pos();
+                    let release = app.gestures.up(c.x, c.y, app.gesture_ms());
+                    let pressed = app.drag.take();
+                    let drag_mode = app.drag_mode;
+                    DRAGGING.store(0, Ordering::Relaxed);
                     if app.active {
                         app.active = false;
                         app.repaint();
                         let r = *PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
                         app.present_rect(r);
                     }
-                    // 拖动落点成为新的桌面锚点（展开态才有意义）；
-                    // 没动过就还是点击，别把"点一下"记成新位置。
-                    if app.press_moved && app.current_mode() == mode::UiMode::Expanded {
-                        let cur = *PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
-                        app.layout.home = (cur.x, cur.y);
-                    }
-                    if !app.press_moved {
-                        app.on_click();
+                    if pressed.is_some() {
+                        // 拖动落点成为新的桌面锚点（展开态才有意义）；
+                        // 没动过就还是点击，别把"点一下"记成新位置。
+                        match release {
+                            Some(input::Press::Drag) => match drag_mode {
+                                mode::UiMode::Expanded => app.end_card_drag(),
+                                mode::UiMode::Island => app.end_island_drag(),
+                                mode::UiMode::Hidden => {}
+                            },
+                            Some(input::Press::Click) => app.on_click(),
+                            None => {}
+                        }
                     }
                 }
             });
@@ -1683,7 +2806,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_RBUTTONUP => {
             // 右键不再退出（T7 review：原型遗留，常驻应用误触即退；托盘「退出」
-            // 与 WM_CLOSE 才是正式出口）。右键菜单未要求，吞掉即可。
+            // 与 WM_CLOSE 才是正式出口）。右键卡片与托盘右键同菜单。
+            show_tray_menu(window::cursor_pos());
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            APP.with(|a| {
+                if let Some(app) = a.borrow_mut().as_mut() {
+                    app.on_displays_changed();
+                }
+            });
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -1703,8 +2835,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     app.save_config();
                 }
             });
+            TRAY.with(|t| {
+                *t.borrow_mut() = None;
+            });
             unsafe {
                 let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
+                let _ = UnregisterHotKey(Some(hwnd), hotkey::FALLBACK_ID);
             }
             PostQuitMessage(0);
             LRESULT(0)
@@ -1792,19 +2928,7 @@ fn log_boot(s: &str) {
 }
 
 fn log_line(s: &str) {
-    use std::io::Write;
-    let p = std::env::temp_dir().join("netglass-log.txt");
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(p)
-    {
-        // 常驻进程无界追加会慢慢长大；超 256KB 清空重来
-        if f.metadata().map(|m| m.len() > 256 * 1024).unwrap_or(false) {
-            let _ = f.set_len(0);
-        }
-        let _ = writeln!(f, "{s}");
-    }
+    obs::info(s);
 }
 
 /// 诊断用形态钳制（`--mode=island|expanded|hidden`）：测量/截图时保持单一形态，
@@ -1988,6 +3112,43 @@ fn morph_frame(ms: f64, args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn facts_dump() {
+    let cfg = config::load();
+    let mut sampler = facts::FactsSampler::new(settings_of(&cfg));
+    let now = Instant::now();
+    let facts = sampler.sample(now);
+    let state = view::reduce(&view::ViewState::default(), &facts, now);
+    println!("route={:?}", facts.egress.route);
+    println!("route_v6={:?}", facts.egress.route_v6);
+    println!("candidates={:?}", facts.egress.candidates);
+    println!("connectivity={:?}", facts.connectivity);
+    println!("wifi={:?}", facts.wifi);
+    println!("proxy={:?}", facts.proxy);
+    println!(
+        "power={:?} metered={:?}",
+        facts.env.power, facts.env.metered
+    );
+    println!(
+        "view egress={:?}({}) wifi={:?}({}) accelerator={:?}({}) dot={:?}",
+        state.egress,
+        state.egress.text(),
+        state.wifi,
+        state.wifi.text(),
+        state.accelerator,
+        state.accelerator.text(),
+        dot_of(&state.accelerator)
+    );
+    println!(
+        "view down={} {} up={} {} history={} probe_fresh={}",
+        state.down.text,
+        state.down.unit.map(|unit| unit.as_str()).unwrap_or(""),
+        state.up.text,
+        state.up.unit.map(|unit| unit.as_str()).unwrap_or(""),
+        state.history.len(),
+        state.probe_fresh
+    );
+}
+
 fn run(args: &[String]) -> Result<()> {
     // P4-4 单实例：第二个进程不建窗，唤起既有窗后立刻退出。
     // 诊断参数（--bench/--selftest/…）在上面的 main 里已各自 return，不受影响。
@@ -1998,33 +3159,65 @@ fn run(args: &[String]) -> Result<()> {
         return Ok(());
     }
 
-    let scale = window::dpi_scale();
     let screen = screen_rect();
     let silent = args.iter().any(|a| a == "--silent");
     let mode_override = parse_mode_override(args);
     let dot_override = parse_dot_override(args);
-    let island_pos = window::parse_points(args, "--island-pos").first().copied();
+    let island_override = window::parse_points(args, "--island-pos").first().copied();
 
     // P4-3：位置/锁定/自启跨重启保持。config.json 与 WebView 版同一文件。
-    let stored = config::load();
-    let want_locked = stored.locked.unwrap_or(false);
-    let want_autostart = stored.autostart.unwrap_or(true);
+    let _ = obs::init(&config::dir());
+    obs::install_panic_hook(env!("CARGO_PKG_VERSION"), env!("NETGLASS_BUILD_COMMIT"));
+    let displays = geometry_displays();
+    let (app_cfg, migrated) = config::load_or_migrate(&display_infos(&displays));
+    let scale = startup_scale(&app_cfg, &displays);
+    anim::set_reduced_motion(!client_area_animation_enabled());
+    let want_locked = app_cfg.locked.unwrap_or(false);
+    let want_autostart = app_cfg.autostart.unwrap_or(true);
+    let hide_on_fullscreen = app_cfg.hide_on_fullscreen;
+    let start_delay_sec = app_cfg.start_delay_sec;
+    PIN_EXPANDED.store(app_cfg.pin_expanded as u8, Ordering::Relaxed);
+    CFG_ANCHOR.store(
+        anchor_code(geometry_anchor(app_cfg.island.anchor)),
+        Ordering::Relaxed,
+    );
+    let settings = Arc::new(Mutex::new(settings_of(&app_cfg)));
 
     log_boot(&format!(
-        "boot args={args:?} silent={silent} scale={scale} dpi={} screen={}x{} mode={mode_override:?} config={stored:?}",
+        "boot args={args:?} silent={silent} scale={scale} dpi={} screen={}x{} mode={mode_override:?} start_delay={start_delay_sec} config={app_cfg:?} migrated={migrated} reduced_motion={}",
         unsafe { GetDpiForSystem() },
         screen.w,
-        screen.h
+        screen.h,
+        anim::reduced_motion()
     ));
 
     // 位置：命令行 --pos 优先（诊断/截图用），否则用可信配置，否则默认锚点。
-    let card_w = (mode::CARD_W * scale as f64).round() as i32;
-    let card_h = (mode::CARD_H * scale as f64).round() as i32;
+    let work = primary_work(&displays);
     let home = match window::parse_points(args, "--pos").first() {
         Some(p) => *p,
-        None => config::usable_home(&stored, screen, card_w, card_h)
-            .unwrap_or_else(|| mode::default_home(screen, scale)),
+        None => home_from_config(&app_cfg, &displays, scale)
+            .unwrap_or_else(|| mode::default_home(work, scale)),
     };
+    let cfg_custom = island_dip(&app_cfg);
+    let island_work = island_monitor(&app_cfg, &displays)
+        .map(|monitor| monitor.work)
+        .unwrap_or(work);
+    if let Ok(mut custom) = ISLAND_CUSTOM.lock() {
+        *custom = cfg_custom;
+    }
+    if let Ok(mut custom_work) = ISLAND_CUSTOM_WORK.lock() {
+        *custom_work = cfg_custom.map(|_| island_work);
+    }
+    let island_pos = island_override.or_else(|| {
+        let rect = island_rect_now(
+            geometry_anchor(app_cfg.island.anchor),
+            cfg_custom,
+            island_work,
+            scale,
+            None,
+        );
+        Some((rect.x, rect.y))
+    });
     // 跨屏 DPI 变化时 `on_dpi_changed` 会重算 scale/screen（它是 App 字段，
     // 这里只留注释说明为什么启动时读一次就够）。
     let layout = mode::Layout {
@@ -2063,7 +3256,6 @@ fn run(args: &[String]) -> Result<()> {
 
     // 诊断/截图用：`--exit-after MS` 到点自动退出（不 kill 进程）。
     if let Some(ms) = parse_flag_value(args, "--exit-after").and_then(|v| v.parse::<u64>().ok()) {
-        let raw = raw;
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(ms));
             window::post(raw, WM_CLOSE);
@@ -2073,17 +3265,26 @@ fn run(args: &[String]) -> Result<()> {
         *g = initial_rect;
     }
 
-    let (tx, rx) = mpsc::channel::<netmon::Sample>();
-    let probe_state = Arc::new(Mutex::new(None::<probe::ProbePayload>));
+    let (tx, rx) = mpsc::channel::<facts::SystemFacts>();
+    let shared = Arc::new(Mutex::new(ProbeShared::default()));
 
-    // 1 Hz sampler: same logic as the Tauri app (GetIfEntry2 diff + default route).
     {
-        let raw = raw;
+        let settings = Arc::clone(&settings);
+        let shared = Arc::clone(&shared);
         std::thread::spawn(move || {
-            let mut sampler = netmon::Sampler::new();
+            let initial = settings.lock().map(|s| s.clone()).unwrap_or_default();
+            let mut sampler = facts::FactsSampler::new(initial);
             loop {
-                let s = sampler.sample(true);
-                if tx.send(s).is_err() {
+                let now = Instant::now();
+                let current = settings.lock().map(|s| s.clone()).unwrap_or_default();
+                sampler.set_settings(current);
+                let mut f = sampler.sample(now);
+                if let Ok(mut slot) = shared.lock() {
+                    f.probe.proxy = slot.outcome.clone();
+                    f.probe.direct = slot.direct.clone();
+                    slot.context = Some(probe::ProbeContext::from_facts(&f));
+                }
+                if tx.send(f).is_err() {
                     break;
                 }
                 window::post_sample(raw);
@@ -2092,59 +3293,42 @@ fn run(args: &[String]) -> Result<()> {
         });
     }
 
-    // 探针线程（移植自 src-tauri）：本地状态 2 s 廉价路径（监听表 PID + hosts mtime
-    // 门控），外网时延 10 s 一轮，电池下不发外网探测，窗口隐藏时完全停手。
     {
-        let state = probe_state.clone();
-        let raw = raw;
+        let settings = Arc::clone(&settings);
+        let shared = Arc::clone(&shared);
         std::thread::spawn(move || {
-            let mut cached: Option<probe::ProbePayload> = None;
-            let mut last_local: Option<Instant> = None;
-            let mut last_external: Option<Instant> = None;
-            let mut last_port: Option<u16> = None;
+            let mut engine = probe::ProbeEngine::new(0x5DEE_CE66_D1CE_4B15);
             std::thread::sleep(Duration::from_secs(3));
             loop {
                 let visible = VISIBLE_FLAG.load(Ordering::Relaxed) != 0;
-                let local_due = last_local
-                    .map(|t| t.elapsed() >= Duration::from_secs(2))
-                    .unwrap_or(true);
-                if visible && local_due {
-                    let battery = probe::on_battery();
-                    let external_due = !battery
-                        && last_external
-                            .map(|t| t.elapsed() >= Duration::from_secs(10))
-                            .unwrap_or(true);
-                    let p = if external_due {
-                        let p = probe::run_probe();
-                        cached = Some(p.clone());
-                        last_external = Some(Instant::now());
-                        p
-                    } else {
-                        let mut p = match &cached {
-                            Some(c) => {
-                                let mut p2 = c.clone();
-                                p2.proxy = probe::proxy_state();
-                                p2
+                let policy = settings
+                    .lock()
+                    .map(|settings| settings.probe.clone())
+                    .unwrap_or_default();
+                let context = shared.lock().ok().and_then(|slot| slot.context);
+                if visible {
+                    if let Some(context) = context {
+                        let due = engine.decision(&context, &policy, Instant::now())
+                            == probe::ProbeDecision::Due;
+                        if due {
+                            let proxy = path_probe(&context, &policy);
+                            let direct = policy
+                                .direct
+                                .then(|| probe::probe_direct(&policy.target, 443, policy.timeout));
+                            if let Ok(mut slot) = shared.lock() {
+                                if proxy.is_some() {
+                                    slot.outcome = proxy;
+                                }
+                                if direct.is_some() {
+                                    slot.direct = direct;
+                                }
                             }
-                            None => probe::offline_payload(),
-                        };
-                        if p.proxy.port != last_port {
-                            p.via = p.proxy.port.map(|port| {
-                                probe::http_connect_probe(port, "github.com", 443, 5000)
-                            });
+                            engine.mark_done(&policy, Instant::now());
+                            window::post_sample(raw);
                         }
-                        p
-                    };
-                    let mut p = p;
-                    p.battery = battery;
-                    last_port = p.proxy.port;
-                    if let Ok(mut g) = state.lock() {
-                        *g = Some(p);
                     }
-                    window::post_sample(raw);
-                    last_local = Some(Instant::now());
                 }
-                std::thread::sleep(Duration::from_secs(if visible { 1 } else { 2 }));
+                std::thread::sleep(Duration::from_millis(500));
             }
         });
     }
@@ -2153,19 +3337,10 @@ fn run(args: &[String]) -> Result<()> {
     // backdrop used in tests, installers, media players) can still land above
     // us. Re-assert WS_EX_TOPMOST every 2 s; it is cheap and never activates.
     {
-        let raw = raw;
         std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(2));
-            unsafe {
-                let _ = SetWindowPos(
-                    HWND(raw as *mut std::ffi::c_void),
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+            std::thread::sleep(Duration::from_secs(10));
+            if VISIBLE_FLAG.load(Ordering::Relaxed) != 0 {
+                reassert_topmost(raw);
             }
         });
     }
@@ -2173,12 +3348,11 @@ fn run(args: &[String]) -> Result<()> {
     // P4-5 DPI 轮询兜底：窗口位置由 ULW 的 pptDst 决定，跨屏拖动可能不发
     // WM_DPICHANGED。2 s 查一次 GetDpiForWindow，变了就交给 UI 线程重建。
     {
-        let raw = raw;
         std::thread::spawn(move || {
-            let mut last = unsafe { window::dpi_scale_for(HWND(raw as *mut std::ffi::c_void)) };
+            let mut last = window::dpi_scale_for(HWND(raw as *mut std::ffi::c_void));
             loop {
                 std::thread::sleep(Duration::from_secs(2));
-                let now = unsafe { window::dpi_scale_for(HWND(raw as *mut std::ffi::c_void)) };
+                let now = window::dpi_scale_for(HWND(raw as *mut std::ffi::c_void));
                 if (now - last).abs() > 0.001 {
                     last = now;
                     window::post_dpi(raw, (now * 96.0).round() as u32);
@@ -2187,6 +3361,9 @@ fn run(args: &[String]) -> Result<()> {
         });
     }
 
+    let thresholds = input::Thresholds::system(scale);
+    let mut gestures = input::GestureState::new();
+    gestures.set_thresholds(thresholds);
     let mut app = App {
         ui,
         hwnd,
@@ -2201,7 +3378,10 @@ fn run(args: &[String]) -> Result<()> {
         active: false,
         drag: None,
         rx,
-        probe: probe_state,
+        view: view::ViewState::default(),
+        facts: None,
+        cfg: app_cfg,
+        settings: Arc::clone(&settings),
         battery: false,
         tint: island::TintTween::new(dot_override.unwrap_or(island::DotColor::Green)),
         dot_target: dot_override.unwrap_or(island::DotColor::Green),
@@ -2220,9 +3400,10 @@ fn run(args: &[String]) -> Result<()> {
         detail_tone: card::Tone::Warn,
         latency: None,
         link_mbps: None,
-        down: ("—".to_string(), "MB/s".to_string()),
-        up: ("—".to_string(), "MB/s".to_string()),
+        down: ("—".to_string(), String::new()),
+        up: ("—".to_string(), String::new()),
         last_key: String::new(),
+        probe_log_key: String::new(),
         hover_anim: fx::HoverAnim::new(),
         hover_timer_on: false,
         hover_t0: Instant::now(),
@@ -2230,8 +3411,6 @@ fn run(args: &[String]) -> Result<()> {
         number_timer_on: false,
         num_t0: Instant::now(),
         num_last: Instant::now(),
-        rate_down: 0.0,
-        rate_up: 0.0,
         morph: None,
         morph_timer_on: false,
         morph_alpha_step: u8::MAX,
@@ -2241,13 +3420,20 @@ fn run(args: &[String]) -> Result<()> {
         last_click: None,
         last_click_mode: None,
         click_t0: Instant::now(),
-        press: None,
-        press_moved: false,
+        gestures,
+        thresholds,
+        drag_mode: initial_mode,
+        hover_gate: input::HoverGate::new(),
+        hover_intent_on: false,
+        hover_clock_ms: 0.0,
+        hover_rate: hover_rate(true),
+        hint_until: None,
         locked: lock::Lock::new(want_locked),
         hotkey: None,
         autostart_on: false,
         last_shown: initial_mode,
     };
+    app.apply_theme();
     app.repaint();
     app.present_rect(initial_rect);
     app.sync_timer();
@@ -2269,20 +3455,26 @@ fn run(args: &[String]) -> Result<()> {
     log_boot(&format!("boot hotkey={:?}", hotkey.map(|h| h.label)));
 
     // P4-1 托盘：图标从内嵌 PNG 生成；失败也不影响主窗口（菜单可由快捷键兜底）。
-    let tray_ok = match tray::Tray::add(hwnd) {
-        Ok(t) => {
-            TRAY.with(|slot| *slot.borrow_mut() = Some(t));
-            true
-        }
-        Err(e) => {
-            log_line(&format!("tray add failed: {e:?}"));
-            false
-        }
+    let tray = tray::Tray::add(hwnd, want_autostart);
+    let tray_ok = tray.added();
+    TRAY.with(|slot| *slot.borrow_mut() = Some(tray));
+    let menu_hotkey = if tray_ok {
+        None
+    } else {
+        log_line("tray add failed; retrying in background, fallback menu hotkey armed");
+        hotkey::register(hwnd, hotkey::FALLBACK_ID, &hotkey::FALLBACK_CANDIDATES)
     };
+    log_boot(&format!(
+        "boot tray={tray_ok} menu_hotkey={:?}",
+        menu_hotkey.map(|h| h.label)
+    ));
 
     // P4-3 自启：首次运行默认开（对齐现版 want_autostart = cfg.autostart.unwrap_or(true)）。
-    let autostart_cmd = autostart::ensure(want_autostart);
+    let autostart_cmd = autostart::ensure(want_autostart, &exe_path());
     let autostart_on = autostart::is_enabled();
+    log_line(&format!(
+        "autostart want={want_autostart} outcome={autostart_cmd:?} registry_on={autostart_on}"
+    ));
 
     // 状态回填到 App（单实例/托盘/热键/自启都要在 UI 线程可见）。
     APP.with(|a| {
@@ -2322,7 +3514,6 @@ fn run(args: &[String]) -> Result<()> {
     // 诊断：`--show-after MS` 起手隐藏，到点后走真实 apply_mode 显示初始形态
     // （验证"隐藏 -> 恢复首帧无空板"）。不改变默认路径。
     if let Some(ms) = parse_flag_value(args, "--show-after").and_then(|v| v.parse::<u64>().ok()) {
-        let raw = raw;
         let m = initial_mode;
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(ms));
@@ -2335,7 +3526,6 @@ fn run(args: &[String]) -> Result<()> {
     // on_dpi_changed 路径，单屏机器也能验证"重建 surface/字号 + 刷新屏幕 DC
     // 缓存"这一段）。参数是目标 DPI（96/144/192…），不是毫秒。
     if let Some(dpi) = parse_flag_value(args, "--dpi-test").and_then(|v| v.parse::<u32>().ok()) {
-        let raw = raw;
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(1500));
             window::post_dpi(raw, dpi);
@@ -2345,7 +3535,6 @@ fn run(args: &[String]) -> Result<()> {
     // 诊断：`--morph-demo` 走真实 apply_mode 路径交替两态（截图/几何采样用），
     // 不接形态线程也不改默认行为。
     if args.iter().any(|a| a == "--morph-demo") {
-        let raw = raw;
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(900));
             let mut island = true;
@@ -2365,10 +3554,11 @@ fn run(args: &[String]) -> Result<()> {
 
     // 形态线程：260 ms 前台轮询 → ModeGate → 三态（spec D3 维持 260 ms）。
     if !args.iter().any(|a| a == "--morph-demo") {
-        let raw = raw;
         let mut layout = layout;
+        let island_pinned = island_override.is_some();
         std::thread::spawn(move || {
             let warmup = Instant::now();
+            let warmup_ms = startup_warmup_ms(silent, start_delay_sec);
             let mut last_other = unsafe { GetForegroundWindow() };
             let mut gate = mode::ModeGate::new();
             // --mode=hidden 直接落到 D6 的托盘隐藏路径（测量隐藏态用）。
@@ -2376,10 +3566,12 @@ fn run(args: &[String]) -> Result<()> {
                 gate.set_manual_hidden(true);
             }
             let mut silent_pending = silent && mode_override.is_none();
-            let mut anchor = mode::IslandAnchor::Center;
+            let mut displays = geometry_displays();
+            let mut display_ticks = 0u32;
+            let mut island_display: Option<String> = None;
             loop {
                 std::thread::sleep(mode::POLL);
-                if warmup.elapsed() < Duration::from_millis(1600) {
+                if warmup.elapsed() < Duration::from_millis(warmup_ms) {
                     continue;
                 }
                 let mut fg = unsafe { GetForegroundWindow() };
@@ -2399,21 +3591,29 @@ fn run(args: &[String]) -> Result<()> {
                 // D6：托盘的"显示/隐藏"每拍同步给 gate——隐藏后全屏路过、
                 // 退出全屏、桌面稳定都不得把它抢回来；只有托盘"显示"才清零。
                 gate.set_manual_hidden(MANUAL_HIDDEN.load(Ordering::Relaxed) != 0);
+                gate.set_pin_expanded(PIN_EXPANDED.load(Ordering::Relaxed) != 0);
                 // 跨屏 DPI 变化：UI 线程算好的新布局在这里换掉自己的副本，
                 // 否则本线程会按旧缩放重算胶囊/卡片目标，把窗口弹回旧尺寸。
                 if let Some(u) = DPI_UPDATE.lock().ok().and_then(|mut g| g.take()) {
                     layout.scale = u.scale;
                     layout.screen = u.screen;
                     layout.home = u.home;
-                    anchor = mode::IslandAnchor::Center;
-                    layout.anchor = anchor;
+                    layout.anchor = mode::IslandAnchor::Center;
+                    displays = geometry_displays();
+                    display_ticks = 0;
                     // 本拍算出的 target 立刻按新缩放对齐：否则这一拍还会用
                     // 旧 layout 的几何发一帧，表现为跨屏瞬间窗口尺寸回弹。
                     if let Some(r) = layout.target(current) {
-                        if current != mode::UiMode::Hidden {
+                        if current != mode::UiMode::Hidden && DRAGGING.load(Ordering::Relaxed) == 0
+                        {
                             anim::snap_to(r);
                         }
                     }
+                }
+                display_ticks = display_ticks.wrapping_add(1);
+                if display_ticks.is_multiple_of(8) || DISPLAYS_DIRTY.swap(0, Ordering::Relaxed) != 0
+                {
+                    displays = geometry_displays();
                 }
                 // hover 放大由 UI 线程写 HOT；躲让重算 target 时必须用同一尺寸，
                 // 否则 hover 中遇到躲让会把胶囊缩回 144×34。
@@ -2422,29 +3622,58 @@ fn run(args: &[String]) -> Result<()> {
                 // 前台窗口压住顶部居中时躲到没被覆盖的一角；只是平移窗口，
                 // 不换内容。任务栏/Alt+Tab 覆盖层保持当前挂载点，避免来回跳。
                 // --island-pos 诊断把胶囊钉死后不再躲让（测量/截图不被前台变化污染）。
-                let next_anchor = if layout.island_pos.is_some() {
-                    anchor
-                } else if kind == mode::FgKind::App {
-                    match fg_window_rect(fg) {
-                        Some(rect) => {
-                            mode::pick_anchor(Some(rect), layout.island_center(), layout.screen)
+                if !island_pinned && DRAGGING.load(Ordering::Relaxed) == 0 {
+                    let anchor = anchor_from_code(CFG_ANCHOR.load(Ordering::Relaxed));
+                    let custom = ISLAND_CUSTOM.lock().ok().and_then(|g| *g);
+                    let custom_work = ISLAND_CUSTOM_WORK.lock().ok().and_then(|g| *g);
+                    let fg_rect = if kind == mode::FgKind::App {
+                        fg_window_rect(fg)
+                    } else {
+                        None
+                    };
+                    let (work, fg_info) = if anchor == geometry::Anchor::Custom {
+                        let work = custom_work
+                            .filter(|work| {
+                                displays
+                                    .monitors
+                                    .iter()
+                                    .any(|monitor| monitor.work == *work)
+                            })
+                            .unwrap_or_else(|| primary_work(&displays));
+                        (work, None)
+                    } else {
+                        let work = match fg_rect {
+                            Some(rect) => {
+                                let monitor = displays.overlapping(rect).or_else(|| {
+                                    displays.at_point(rect.x + rect.w / 2, rect.y + rect.h / 2)
+                                });
+                                match monitor {
+                                    Some(monitor) => {
+                                        island_display = Some(monitor.device.clone());
+                                        monitor.work
+                                    }
+                                    None => island_work_for(&displays, island_display.as_deref()),
+                                }
+                            }
+                            None => island_work_for(&displays, island_display.as_deref()),
+                        };
+                        let fg_info = fg_rect.map(|rect| geometry::Foreground {
+                            rect,
+                            maximized: fg_is_maximized(fg),
+                        });
+                        (work, fg_info)
+                    };
+                    let rect = island_rect_now(anchor, custom, work, layout.scale, fg_info);
+                    let next = Some((rect.x, rect.y));
+                    if layout.island_pos != next {
+                        layout.island_pos = next;
+                        if let Ok(mut base) = ISLAND_BASE.lock() {
+                            *base = next;
                         }
-                        // 阴影/离屏辅助窗口拿不到可信矩形：保持当前挂载点
-                        None => anchor,
-                    }
-                } else if kind == mode::FgKind::Desktop {
-                    mode::IslandAnchor::Center
-                } else {
-                    anchor
-                };
-                if next_anchor != anchor {
-                    anchor = next_anchor;
-                    layout.anchor = anchor;
-                    ANCHOR.store(mode::anchor_code(anchor), Ordering::Relaxed);
-                    log_line(&format!("anchor {:?} fg={class}", anchor));
-                    if current == mode::UiMode::Island {
-                        if let Some(r) = layout.target(current) {
-                            anim::animate_to(r, mode::DODGE_MOTION);
+                        if let Some(target) = layout.target(mode::UiMode::Island) {
+                            if current == mode::UiMode::Island {
+                                anim::animate_to(target, mode::DODGE_MOTION);
+                            }
                         }
                     }
                 }
@@ -2463,7 +3692,9 @@ fn run(args: &[String]) -> Result<()> {
                     now,
                     mode::FgSnapshot {
                         kind,
-                        fullscreen: kind == mode::FgKind::App && fg_is_fullscreen(fg),
+                        fullscreen: kind == mode::FgKind::App
+                            && hide_on_fullscreen
+                            && fg_is_fullscreen(fg),
                         // 双击收回后压过桌面 2 s settle（对照 MANUAL_ISLAND）。
                         manual_island: MANUAL_ISLAND.load(Ordering::Relaxed) != 0,
                         pinned_here: pinned,
@@ -2885,4 +4116,400 @@ fn rounded_rect_sdf(px: f32, py: f32, w: f32, h: f32, r: f32) -> f32 {
     let qy = (py - h / 2.0).abs() - (h / 2.0 - r);
     let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
     outside + qx.max(qy).min(0.0) - r
+}
+
+#[cfg(test)]
+mod integration {
+    use super::*;
+
+    fn displays() -> geometry::Displays {
+        geometry::Displays::new(vec![
+            geometry::Monitor {
+                device: "\\\\.\\DISPLAY1".to_string(),
+                bounds: anim::Rect::new(0, 0, 1920, 1080),
+                work: anim::Rect::new(0, 0, 1920, 1040),
+                dpi: 96,
+                primary: true,
+            },
+            geometry::Monitor {
+                device: "\\\\.\\DISPLAY2".to_string(),
+                bounds: anim::Rect::new(1920, 0, 2560, 1440),
+                work: anim::Rect::new(2040, 0, 2440, 1400),
+                dpi: 144,
+                primary: false,
+            },
+        ])
+    }
+
+    fn saved(monitor: &str, x: i32, y: i32) -> config::Config {
+        let mut cfg = config::Config::default();
+        cfg.position = config::Position {
+            monitor: Some(monitor.to_string()),
+            x: Some(x),
+            y: Some(y),
+            unit: config::Unit::Dip,
+        };
+        cfg
+    }
+
+    #[test]
+    fn saved_dip_position_resolves_on_its_own_monitor() {
+        let d = displays();
+        let cfg = saved("\\\\.\\DISPLAY2", 40, 200);
+        assert_eq!(home_from_config(&cfg, &d, 1.0), Some((2100, 300)));
+        let cfg = saved("\\\\.\\DISPLAY1", 100, 120);
+        assert_eq!(home_from_config(&cfg, &d, 1.0), Some((100, 120)));
+    }
+
+    #[test]
+    fn missing_monitor_position_falls_back_and_clamps() {
+        let d = displays();
+        let cfg = saved("GONE", 5000, -50);
+        assert_eq!(home_from_config(&cfg, &d, 1.0), Some((1600, 0)));
+    }
+
+    #[test]
+    fn physical_unit_positions_are_clamped_not_scaled() {
+        let d = displays();
+        let mut cfg = config::Config::default();
+        cfg.position = config::Position {
+            monitor: Some("\\\\.\\DISPLAY1".to_string()),
+            x: Some(4000),
+            y: Some(2000),
+            unit: config::Unit::Physical,
+        };
+        assert_eq!(home_from_config(&cfg, &d, 1.0), Some((1600, 840)));
+    }
+
+    #[test]
+    fn no_saved_position_means_use_the_default_home() {
+        let d = displays();
+        assert_eq!(home_from_config(&config::Config::default(), &d, 1.0), None);
+        assert_eq!(mode::default_home(primary_work(&d), 1.0), (800, 124));
+    }
+
+    #[test]
+    fn menu_anchor_names_map_to_config_and_geometry() {
+        for anchor in menu::Anchor::ALL {
+            let cfg = config_anchor(anchor);
+            assert_eq!(menu_anchor(cfg), anchor);
+            assert_eq!(geometry_anchor(cfg).as_str(), cfg.as_str());
+            assert_eq!(
+                anchor_from_code(anchor_code(geometry_anchor(cfg))),
+                geometry_anchor(cfg)
+            );
+        }
+        assert_eq!(anchor_from_code(9), geometry::Anchor::BottomRight);
+    }
+
+    #[test]
+    fn island_rect_defaults_to_bottom_right_and_never_enters_the_menu_zone() {
+        let work = anim::Rect::new(0, 0, 1920, 1040);
+        let base = island_rect_now(geometry::Anchor::BottomRight, None, work, 1.0, None);
+        assert_eq!(base, anim::Rect::new(1768, 998, 144, 34));
+        let fg = geometry::Foreground {
+            rect: anim::Rect::new(-8, -8, 1936, 1056),
+            maximized: true,
+        };
+        assert_eq!(
+            island_rect_now(geometry::Anchor::TopCenter, None, work, 1.0, Some(fg)),
+            base
+        );
+    }
+
+    #[test]
+    fn island_custom_dip_is_relative_to_its_monitor_work() {
+        let d = displays();
+        let mut cfg = config::Config::default();
+        cfg.island.anchor = config::Anchor::Custom;
+        cfg.island.monitor = Some("\\\\.\\DISPLAY2".to_string());
+        cfg.island.x = Some(40);
+        cfg.island.y = Some(100);
+        assert_eq!(island_dip(&cfg), Some((40.0, 100.0)));
+        let work = island_monitor(&cfg, &d)
+            .map(|monitor| monitor.work)
+            .expect("custom monitor");
+        assert_eq!(work, anim::Rect::new(2040, 0, 2440, 1400));
+        let rect = island_rect_now(geometry::Anchor::Custom, island_dip(&cfg), work, 1.5, None);
+        assert_eq!((rect.x, rect.y), (2100, 150));
+        assert_eq!(custom_dip(rect, work, 1.5), (40.0, 100.0));
+        cfg.island.x = None;
+        assert_eq!(island_dip(&cfg), None);
+    }
+
+    #[test]
+    fn missing_island_monitor_falls_back_to_primary() {
+        let d = displays();
+        let mut cfg = config::Config::default();
+        cfg.island.monitor = Some("GONE".to_string());
+        assert_eq!(
+            island_monitor(&cfg, &d).map(|monitor| monitor.work),
+            Some(anim::Rect::new(0, 0, 1920, 1040))
+        );
+        cfg.island.monitor = None;
+        assert_eq!(
+            island_monitor(&cfg, &d).map(|monitor| monitor.device.as_str()),
+            Some("\\\\.\\DISPLAY1")
+        );
+    }
+
+    #[test]
+    fn island_work_follows_the_foreground_monitor_until_desktop() {
+        let d = displays();
+        assert_eq!(
+            island_work_for(&d, Some("\\\\.\\DISPLAY2")),
+            anim::Rect::new(2040, 0, 2440, 1400)
+        );
+        assert_eq!(
+            island_work_for(&d, Some("GONE")),
+            anim::Rect::new(0, 0, 1920, 1040)
+        );
+        assert_eq!(island_work_for(&d, None), anim::Rect::new(0, 0, 1920, 1040));
+    }
+
+    #[test]
+    fn drag_settles_inside_work_and_snaps_within_twelve_dip() {
+        let work = anim::Rect::new(0, 0, 1920, 1040);
+        let nudged = anim::Rect::new(1770, 1000, 144, 34);
+        assert_eq!(
+            settle_rect(nudged, work, 1.0, true),
+            anim::Rect::new(1776, 1006, 144, 34)
+        );
+        assert_eq!(settle_rect(nudged, work, 1.0, false), nudged);
+        let far = anim::Rect::new(4000, -300, 144, 34);
+        assert_eq!(
+            settle_rect(far, work, 1.0, true),
+            anim::Rect::new(1776, 0, 144, 34)
+        );
+        let inside = anim::Rect::new(300, 300, 144, 34);
+        assert_eq!(settle_rect(inside, work, 1.0, true), inside);
+    }
+
+    #[test]
+    fn hover_timeline_compresses_to_the_spec_durations() {
+        assert!((fx::ENTER_MS / hover_rate(true) - 240.0).abs() < 0.001);
+        assert!((fx::LEAVE_MS / hover_rate(false) - 160.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn startup_scale_comes_from_the_saved_monitor() {
+        let d = displays();
+        assert_eq!(startup_scale(&saved("\\\\.\\DISPLAY2", 10, 10), &d), 1.5);
+        assert_eq!(startup_scale(&saved("GONE", 10, 10), &d), 1.0);
+        assert_eq!(startup_scale(&config::Config::default(), &d), 1.0);
+    }
+
+    #[test]
+    fn negative_monitor_coordinates_are_preserved() {
+        let d = geometry::Displays::new(vec![
+            geometry::Monitor {
+                device: "LEFT".to_string(),
+                bounds: anim::Rect::new(-1920, -200, 1920, 1080),
+                work: anim::Rect::new(-1920, -200, 1920, 1040),
+                dpi: 120,
+                primary: false,
+            },
+            geometry::Monitor {
+                device: "PRIMARY".to_string(),
+                bounds: anim::Rect::new(0, 0, 1920, 1080),
+                work: anim::Rect::new(0, 0, 1920, 1040),
+                dpi: 96,
+                primary: true,
+            },
+        ]);
+        let mut cfg = config::Config::default();
+        cfg.position = config::Position {
+            monitor: Some("LEFT".to_string()),
+            x: Some(10),
+            y: Some(20),
+            unit: config::Unit::Dip,
+        };
+        cfg.island.monitor = Some("LEFT".to_string());
+        assert_eq!(home_from_config(&cfg, &d, 1.0), Some((-1907, -175)));
+        let work = island_monitor(&cfg, &d)
+            .map(|monitor| monitor.work)
+            .expect("left monitor");
+        let rect = island_rect_now(
+            geometry::Anchor::Custom,
+            Some((10.0, 20.0)),
+            work,
+            1.25,
+            None,
+        );
+        assert_eq!((rect.x, rect.y), (-1907, -175));
+    }
+
+    #[test]
+    fn probe_settings_mirror_config() {
+        let mut cfg = config::Config::default();
+        cfg.probe.enabled = false;
+        cfg.probe.allow_on_battery = true;
+        cfg.probe.allow_metered = true;
+        cfg.probe.target = "example.com".to_string();
+        cfg.probe.interval_sec = 45;
+        let settings = settings_of(&cfg);
+        assert!(!settings.probe.enabled);
+        assert!(settings.probe.allow_on_battery);
+        assert!(settings.probe.allow_on_metered);
+        assert_eq!(settings.probe.target, "example.com");
+        assert_eq!(settings.probe.interval, Duration::from_secs(45));
+        assert_eq!(settings.probe.timeout, Duration::from_secs(5));
+        assert_eq!(settings.pin_expanded, cfg.pin_expanded);
+    }
+
+    #[test]
+    fn config_defaults_mean_battery_and_metered_probes_are_paused() {
+        let settings = settings_of(&config::Config::default());
+        assert!(settings.probe.enabled);
+        assert!(!settings.probe.allow_on_battery);
+        assert!(!settings.probe.allow_on_metered);
+    }
+
+    #[test]
+    fn view_tones_map_to_card_tones() {
+        assert_eq!(tone_of(view::Tone::Red), card::Tone::Error);
+        assert_eq!(tone_of(view::Tone::Amber), card::Tone::Warn);
+        for tone in [view::Tone::Green, view::Tone::Orange, view::Tone::Grey] {
+            assert_eq!(tone_of(tone), card::Tone::Normal);
+        }
+    }
+
+    #[test]
+    fn working_accelerators_colour_the_dot_orange_unless_sakura() {
+        assert_eq!(
+            dot_of(&view::AcceleratorState::Off),
+            island::DotColor::Green
+        );
+        assert_eq!(
+            dot_of(&view::AcceleratorState::ProxyBlocked),
+            island::DotColor::Green
+        );
+        assert_eq!(
+            dot_of(&view::AcceleratorState::Accelerating("Watt".to_string())),
+            island::DotColor::Orange
+        );
+        assert_eq!(
+            dot_of(&view::AcceleratorState::Accelerating(
+                "SakuraCat".to_string()
+            )),
+            island::DotColor::Red
+        );
+    }
+
+    #[test]
+    fn wifi_summary_keeps_band_and_signal() {
+        let wifi = facts::WifiFacts {
+            hardware: Some(true),
+            radio_on: Some(true),
+            associated: Some(true),
+            ssid: Some("ChinaNet".to_string()),
+            signal_percent: Some(82),
+            band: Some(facts::Band::B5G),
+            rx_bps: None,
+            tx_bps: None,
+        };
+        assert_eq!(wifi_summary(&wifi), Some("5G · 82%".to_string()));
+        let mut no_band = wifi.clone();
+        no_band.band = None;
+        assert_eq!(wifi_summary(&no_band), Some("82%".to_string()));
+        let mut unknown = facts::WifiFacts::unknown();
+        unknown.hardware = Some(true);
+        assert_eq!(wifi_summary(&unknown), None);
+    }
+
+    #[test]
+    fn latency_keeps_the_last_success_and_marks_it_expired() {
+        let mut state = view::ViewState {
+            accelerator: view::AcceleratorState::ProxyOk(23),
+            ..Default::default()
+        };
+        assert_eq!(
+            latency_text(&state),
+            ("23 ms".to_string(), card::Tone::Normal)
+        );
+
+        state.accelerator = view::AcceleratorState::Stale(23);
+        assert_eq!(
+            latency_text(&state),
+            ("23 ms（过期）".to_string(), card::Tone::Warn)
+        );
+
+        state.accelerator = view::AcceleratorState::ProxyBlocked;
+        state.last_proxy_ok_ms = Some(23);
+        assert_eq!(
+            latency_text(&state),
+            ("23 ms（过期）".to_string(), card::Tone::Warn)
+        );
+
+        state.last_proxy_ok_ms = None;
+        assert_eq!(
+            latency_text(&state),
+            ("不通".to_string(), card::Tone::Error)
+        );
+
+        state.accelerator = view::AcceleratorState::Paused;
+        assert_eq!(latency_text(&state), ("暂停".to_string(), card::Tone::Warn));
+
+        state.accelerator = view::AcceleratorState::Off;
+        assert_eq!(latency_text(&state), ("—".to_string(), card::Tone::Normal));
+    }
+
+    #[test]
+    fn unknown_proxy_facts_keep_the_dot_out_of_the_green() {
+        assert!(proxy_unknown(None));
+        let now = Instant::now();
+        assert!(proxy_unknown(Some(&facts::SystemFacts::unknown(now))));
+        let mut known = facts::SystemFacts::unknown(now);
+        known.proxy.listeners = Some(Vec::new());
+        known.proxy.accelerators = Some(Vec::new());
+        known.proxy.hosts_block = Some(false);
+        assert!(!proxy_unknown(Some(&known)));
+    }
+
+    #[test]
+    fn route_kinds_have_distinct_labels() {
+        let kinds = [
+            facts::EgressKind::Dialup,
+            facts::EgressKind::Wifi,
+            facts::EgressKind::Ethernet,
+            facts::EgressKind::Tun,
+            facts::EgressKind::Vpn,
+            facts::EgressKind::Unknown,
+        ];
+        let mut labels: Vec<&str> = kinds.iter().map(|kind| route_kind_text(*kind)).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), kinds.len());
+    }
+
+    #[test]
+    fn start_delay_only_applies_to_the_silent_autostart_path() {
+        assert_eq!(startup_warmup_ms(false, 10), 1600);
+        assert_eq!(startup_warmup_ms(true, 0), 1600);
+        assert_eq!(startup_warmup_ms(true, 10), 11_600);
+        assert_eq!(startup_warmup_ms(true, 60), 61_600);
+    }
+
+    #[test]
+    fn probe_log_key_tracks_state_not_latency() {
+        let mut state = view::ViewState {
+            accelerator: view::AcceleratorState::ProxyOk(23),
+            ..Default::default()
+        };
+        let first = probe_log_key(&state);
+        state.accelerator = view::AcceleratorState::ProxyOk(99);
+        assert_eq!(probe_log_key(&state), first);
+        state.accelerator = view::AcceleratorState::ProxyBlocked;
+        let blocked = probe_log_key(&state);
+        assert_ne!(blocked, first);
+        state.probe_error = Some(facts::ProbeError::Timeout);
+        let timeout = probe_log_key(&state);
+        assert_ne!(timeout, blocked);
+        state.probe_error = Some(facts::ProbeError::Tcp);
+        assert_ne!(probe_log_key(&state), timeout);
+        state.accelerator = view::AcceleratorState::Accelerating("Watt".to_string());
+        let watt = probe_log_key(&state);
+        state.accelerator = view::AcceleratorState::Accelerating("SakuraCat".to_string());
+        assert_ne!(probe_log_key(&state), watt);
+    }
 }
