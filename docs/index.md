@@ -1,6 +1,7 @@
 # docs 索引
 
 - `spec.md` — 首版交付 spec（历史基线）
+- `spec-v1.1-trust-and-usability.md` — v1.1 可信状态与桌面可用性改进 spec（2026-11-23，待评审）
 - `technical-plan.md` — 首版技术方案（历史）
 - `delivery-report.md` — 交付报告与位置锚点
 - `pm-acceptance-rubric.md` — PM 验收 rubric
