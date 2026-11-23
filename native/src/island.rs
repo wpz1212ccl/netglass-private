@@ -5,6 +5,8 @@
 
 use std::time::Duration;
 
+use crate::facts::{SystemTheme, ThemeChoice};
+
 /// 呼吸灯三态色（对照 `.mdot` / `.mdot.acc` / `.mdot.acc.cat`）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DotColor {
@@ -62,7 +64,13 @@ pub fn breathe_phase(elapsed_ms: f64) -> u8 {
 
 /// 呼吸只在岛态、非电池、非隐藏、非形变时运行；其余情况回到静态点。
 pub fn should_breathe(island: bool, battery: bool, hidden: bool, morph: bool) -> bool {
-    island && !battery && !hidden && !morph
+    breathe_enabled(
+        crate::anim::reduced_motion(),
+        island,
+        battery,
+        hidden,
+        morph,
+    )
 }
 
 /// 当前呼吸相位表（66 ms 驱动 ≤15 fps）。
@@ -164,6 +172,109 @@ pub fn glass_brightness(hot: bool, active: bool) -> f32 {
 pub fn capsule_radius(w: f32, h: f32, scale: f32) -> f32 {
     let _ = w;
     (21.0 * scale).min(h / 2.0)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IslandTheme {
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct IslandPalette {
+    pub surface: (u8, u8, u8),
+    pub surface_alpha: f32,
+    pub rim: (u8, u8, u8),
+    pub rim_alpha: f32,
+    pub primary: (u8, u8, u8),
+    pub secondary: (u8, u8, u8),
+    pub tertiary: (u8, u8, u8),
+}
+
+impl IslandTheme {
+    pub fn from_choice(system: SystemTheme, choice: ThemeChoice) -> Self {
+        match (choice, system) {
+            (ThemeChoice::Light, _) => Self::Light,
+            (ThemeChoice::Dark, _) => Self::Dark,
+            (ThemeChoice::Auto, SystemTheme::Dark) => Self::Dark,
+            (ThemeChoice::Auto, _) => Self::Light,
+        }
+    }
+
+    pub fn from_backdrop(bg: (u8, u8, u8)) -> Self {
+        if crate::card::relative_luminance(bg) < 0.4 {
+            Self::Dark
+        } else {
+            Self::Light
+        }
+    }
+
+    pub fn palette(self) -> IslandPalette {
+        match self {
+            Self::Light => IslandPalette {
+                surface: (247, 248, 250),
+                surface_alpha: 0.96,
+                rim: (18, 21, 26),
+                rim_alpha: 0.10,
+                primary: (18, 21, 26),
+                secondary: (60, 67, 77),
+                tertiary: (86, 95, 106),
+            },
+            Self::Dark => IslandPalette {
+                surface: (27, 30, 36),
+                surface_alpha: 0.96,
+                rim: (255, 255, 255),
+                rim_alpha: 0.16,
+                primary: (244, 246, 250),
+                secondary: (194, 200, 209),
+                tertiary: (152, 161, 172),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DotMark {
+    Solid,
+    Bar,
+    Diamond,
+}
+
+impl DotMark {
+    pub fn of(color: DotColor) -> Self {
+        match color {
+            DotColor::Green => Self::Solid,
+            DotColor::Orange => Self::Bar,
+            DotColor::Red => Self::Diamond,
+        }
+    }
+
+    pub fn from_rgb(rgb: (u8, u8, u8)) -> Self {
+        let mut best = DotColor::Green;
+        let mut best_d = u32::MAX;
+        for color in [DotColor::Green, DotColor::Orange, DotColor::Red] {
+            let c = color.rgb();
+            let dr = c.0 as i32 - rgb.0 as i32;
+            let dg = c.1 as i32 - rgb.1 as i32;
+            let db = c.2 as i32 - rgb.2 as i32;
+            let d = (dr * dr + dg * dg + db * db) as u32;
+            if d < best_d {
+                best_d = d;
+                best = color;
+            }
+        }
+        Self::of(best)
+    }
+}
+
+pub fn breathe_enabled(
+    reduced: bool,
+    island: bool,
+    battery: bool,
+    hidden: bool,
+    morph: bool,
+) -> bool {
+    !reduced && island && !battery && !hidden && !morph
 }
 
 #[cfg(test)]
@@ -289,5 +400,94 @@ mod tests {
         );
         assert!(close(capsule_radius(162.0, 42.0, 1.0), 21.0));
         assert!(close(capsule_radius(200.0, 34.0, 1.0), 17.0));
+    }
+
+    #[test]
+    fn dot_mark_splits_each_status_into_a_distinct_shape() {
+        let marks = [
+            DotMark::of(DotColor::Green),
+            DotMark::of(DotColor::Orange),
+            DotMark::of(DotColor::Red),
+        ];
+        assert_eq!(marks[0], DotMark::Solid);
+        assert_eq!(marks[1], DotMark::Bar);
+        assert_eq!(marks[2], DotMark::Diamond);
+        assert!(marks[0] != marks[1] && marks[1] != marks[2] && marks[0] != marks[2]);
+    }
+
+    #[test]
+    fn dot_mark_recovers_the_status_from_tint_rgb() {
+        for color in [DotColor::Green, DotColor::Orange, DotColor::Red] {
+            assert_eq!(DotMark::from_rgb(color.rgb()), DotMark::of(color));
+        }
+        assert_eq!(DotMark::from_rgb((52, 199, 89)), DotMark::Solid);
+        assert_eq!(DotMark::from_rgb((255, 59, 48)), DotMark::Diamond);
+    }
+
+    #[test]
+    fn island_theme_prefers_explicit_choice_over_system() {
+        use crate::facts::{SystemTheme, ThemeChoice};
+        assert_eq!(
+            IslandTheme::from_choice(SystemTheme::Dark, ThemeChoice::Light),
+            IslandTheme::Light
+        );
+        assert_eq!(
+            IslandTheme::from_choice(SystemTheme::Light, ThemeChoice::Dark),
+            IslandTheme::Dark
+        );
+        assert_eq!(
+            IslandTheme::from_choice(SystemTheme::Dark, ThemeChoice::Auto),
+            IslandTheme::Dark
+        );
+        assert_eq!(
+            IslandTheme::from_choice(SystemTheme::Light, ThemeChoice::Auto),
+            IslandTheme::Light
+        );
+        assert_eq!(
+            IslandTheme::from_choice(SystemTheme::Unknown, ThemeChoice::Auto),
+            IslandTheme::Light
+        );
+    }
+
+    #[test]
+    fn island_theme_follows_the_backdrop_brightness() {
+        assert_eq!(IslandTheme::from_backdrop((0, 0, 0)), IslandTheme::Dark);
+        assert_eq!(IslandTheme::from_backdrop((30, 30, 30)), IslandTheme::Dark);
+        assert_eq!(
+            IslandTheme::from_backdrop((128, 128, 128)),
+            IslandTheme::Dark
+        );
+        assert_eq!(
+            IslandTheme::from_backdrop((240, 240, 240)),
+            IslandTheme::Light
+        );
+        assert_eq!(
+            IslandTheme::from_backdrop((255, 255, 255)),
+            IslandTheme::Light
+        );
+    }
+
+    #[test]
+    fn island_palette_clears_the_body_floor_on_every_backdrop() {
+        for theme in [IslandTheme::Light, IslandTheme::Dark] {
+            let p = theme.palette();
+            for bg in [(0, 0, 0), (30, 30, 30), (128, 128, 128), (240, 240, 240)] {
+                let surface = crate::card::blend(p.surface, p.surface_alpha, bg);
+                for text in [p.primary, p.secondary, p.tertiary] {
+                    assert!(
+                        crate::card::contrast_ratio(text, surface) >= crate::card::BODY_FLOOR,
+                        "{theme:?} {text:?} on {bg:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reduced_motion_silences_breathing() {
+        assert!(breathe_enabled(false, true, false, false, false));
+        assert!(!breathe_enabled(true, true, false, false, false));
+        assert!(!breathe_enabled(false, false, false, false, false));
+        assert!(!breathe_enabled(false, true, true, false, false));
     }
 }

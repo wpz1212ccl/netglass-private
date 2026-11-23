@@ -10,9 +10,20 @@
 //! 「HWND + GetWindowRect/SetWindowPos」换成注入的 `Target`，因此本模块
 //! 零 Win32 依赖、可单测。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+static REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
+
+pub fn set_reduced_motion(on: bool) {
+    REDUCED_MOTION.store(on, Ordering::Relaxed);
+}
+
+pub fn reduced_motion() -> bool {
+    REDUCED_MOTION.load(Ordering::Relaxed)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {
@@ -82,6 +93,10 @@ pub fn start(target: Target, initial: Rect) {
 }
 
 pub fn animate_to(rect: Rect, motion: Motion) {
+    if reduced_motion() {
+        snap_to(rect);
+        return;
+    }
     if let Some(tx) = TX.get() {
         let _ = tx.send(Command {
             rect,
@@ -269,6 +284,18 @@ fn run(target: Target, initial: Rect, rx: Receiver<Command>) {
         }
 
         if idle {
+            continue;
+        }
+
+        if reduced_motion() {
+            geom.set(target_rect);
+            let r = geom.rect();
+            if r != last {
+                (target.apply)(r);
+                last = r;
+            }
+            idle = true;
+            delay_until = None;
             continue;
         }
 

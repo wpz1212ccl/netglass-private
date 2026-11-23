@@ -63,6 +63,19 @@ pub fn size_error(cur: anim::Rect, target: anim::Rect) -> f64 {
 /// （`CONTENT_ENTER_ERR`）。两者都满足前，中间帧只有形状、没有文字
 /// （`.morphing` 语义）。
 pub fn content_ready(t_ms: f64, target: UiMode, cur: anim::Rect, to: anim::Rect) -> bool {
+    content_ready_with(crate::anim::reduced_motion(), t_ms, target, cur, to)
+}
+
+pub fn content_ready_with(
+    reduced: bool,
+    t_ms: f64,
+    target: UiMode,
+    cur: anim::Rect,
+    to: anim::Rect,
+) -> bool {
+    if reduced {
+        return t_ms >= retreat_ms(target);
+    }
     t_ms >= enter_delay_ms(target) && size_error(cur, to) <= CONTENT_ENTER_ERR
 }
 
@@ -234,5 +247,23 @@ mod tests {
         // 终点就是胶囊半径
         let r = morph_frame_radius(anim::Rect::new(0, 0, 216, 51), 480, 216, 1.5);
         assert!((r - 25.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn reduced_motion_trades_the_shape_phase_for_a_fade() {
+        let to = rect(480, 300);
+        let mid = rect(300, 190);
+        assert!(!content_ready_with(true, 0.0, UiMode::Expanded, to, to));
+        assert!(!content_ready_with(true, 89.0, UiMode::Expanded, to, to));
+        assert!(content_ready_with(true, 90.0, UiMode::Expanded, mid, to));
+        assert!(!content_ready_with(false, 90.0, UiMode::Expanded, to, to));
+        assert!(content_ready_with(false, 360.0, UiMode::Expanded, to, to));
+        assert!(content_ready_with(
+            true,
+            250.0,
+            UiMode::Island,
+            mid,
+            rect(216, 51)
+        ));
     }
 }

@@ -11,6 +11,8 @@
 //!
 //! 这里只有时间→数值的纯函数，绘制在 render.rs，定时器在 main.rs。
 
+#![allow(clippy::doc_lazy_continuation)]
+
 /// 详情卡片错峰进场的格子数（`.cell` × 5）。
 pub const CELLS: usize = 5;
 

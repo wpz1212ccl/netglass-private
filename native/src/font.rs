@@ -20,10 +20,12 @@ pub const NAMES: [&str; 5] = [
     "inter-600.ttf",
 ];
 
+#[allow(dead_code)]
 fn u16be(b: &[u8], o: usize) -> Option<u16> {
     Some(u16::from_be_bytes([*b.get(o)?, *b.get(o + 1)?]))
 }
 
+#[allow(dead_code)]
 fn u32be(b: &[u8], o: usize) -> Option<u32> {
     Some(u32::from_be_bytes([
         *b.get(o)?,
@@ -34,12 +36,13 @@ fn u32be(b: &[u8], o: usize) -> Option<u32> {
 }
 
 /// sfnt 魔数：0x00010000 / "true" / "OTTO"（后两者是可选的兼容写法）。
+#[allow(dead_code)]
 pub fn is_sfnt(ttf: &[u8]) -> bool {
-    ttf.len() >= 4
-        && (&ttf[..4] == &[0u8, 1, 0, 0][..] || &ttf[..4] == b"true" || &ttf[..4] == b"OTTO")
+    ttf.len() >= 4 && (ttf[..4] == [0u8, 1, 0, 0] || ttf[..4] == *b"true" || ttf[..4] == *b"OTTO")
 }
 
 /// 从 name 表读 family name（nameID=1，Windows UTF-16BE 记录）。
+#[allow(dead_code)]
 pub fn family_name(ttf: &[u8]) -> Option<String> {
     if !is_sfnt(ttf) {
         return None;
@@ -48,7 +51,7 @@ pub fn family_name(ttf: &[u8]) -> Option<String> {
     let mut name_off = None;
     for i in 0..num_tables {
         let rec = 12 + i * 16;
-        if &ttf.get(rec..rec + 4)?[..] == b"name" {
+        if ttf.get(rec..rec + 4)? == b"name" {
             name_off = Some(u32be(ttf, rec + 8)? as usize);
             break;
         }
@@ -69,8 +72,10 @@ pub fn family_name(ttf: &[u8]) -> Option<String> {
         let start = off + string_off + str_off;
         let bytes = ttf.get(start..start + len)?;
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
             .collect();
         return Some(String::from_utf16_lossy(&units));
     }

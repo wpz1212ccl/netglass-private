@@ -22,6 +22,7 @@ pub const DETAILS_GAP_X: f32 = 26.0;
 pub const DETAILS_SPAN_PAD: f32 = 12.0;
 
 /// 右上角 state 的右边界 = 卡片宽 - 22。
+#[allow(dead_code)]
 pub fn content_right(card_w: f32) -> f32 {
     card_w - PAD_X
 }
@@ -75,6 +76,7 @@ pub fn outside_distance(px: f32, py: f32, w: f32, h: f32, r: f32, n: f32) -> f32
 
 /// 大数字基线：CSS `.num` 字号 46 / line-height 46，在 `.main` 顶部 56 处
 /// 把自然行高居中到 46px 行盒后，基线 = 行盒顶 + 半行距 + ascent。
+#[allow(dead_code)]
 pub fn num_baseline(line_height: f32, ascent: f32) -> f32 {
     MAIN_Y + (MAIN_H - line_height) / 2.0 + ascent
 }
@@ -123,6 +125,115 @@ pub fn format_rate(v: f64) -> (String, String) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Ink {
+    pub rgb: (u8, u8, u8),
+    pub alpha: f32,
+}
+
+impl Ink {
+    pub fn over(self, bg: (u8, u8, u8)) -> (u8, u8, u8) {
+        blend(self.rgb, self.alpha, bg)
+    }
+
+    pub fn contrast(self, bg: (u8, u8, u8)) -> f32 {
+        contrast_ratio(self.over(bg), bg)
+    }
+}
+
+pub const CARD_INK: Ink = Ink {
+    rgb: (18, 21, 26),
+    alpha: 0.92,
+};
+pub const CARD_INK_SECONDARY: Ink = Ink {
+    rgb: (18, 21, 26),
+    alpha: 0.64,
+};
+pub const CARD_INK_TERTIARY: Ink = Ink {
+    rgb: (18, 21, 26),
+    alpha: 0.62,
+};
+pub const CARD_WARN: Ink = Ink {
+    rgb: (150, 80, 0),
+    alpha: 1.0,
+};
+pub const CARD_ERROR: Ink = Ink {
+    rgb: (176, 42, 32),
+    alpha: 1.0,
+};
+pub const CARD_BODY_INKS: [Ink; 4] = [CARD_INK_SECONDARY, CARD_INK_TERTIARY, CARD_WARN, CARD_ERROR];
+
+pub const BODY_FLOOR: f32 = 4.5;
+pub const LARGE_FLOOR: f32 = 3.0;
+const SCRIM_STEP: f32 = 0.02;
+
+const BODY_TARGET: f32 = 4.7;
+const LARGE_TARGET: f32 = 3.3;
+const GLASS_RGB: (u8, u8, u8) = (240, 242, 246);
+const GLASS_ALPHA: f32 = 0.22;
+const GLASS_TINT: (u8, u8, u8) = (18, 28, 48);
+const GLASS_TINT_ALPHA: f32 = 0.045;
+
+fn channel_luminance(v: u8) -> f32 {
+    let v = v as f32 / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub fn relative_luminance(rgb: (u8, u8, u8)) -> f32 {
+    0.2126 * channel_luminance(rgb.0)
+        + 0.7152 * channel_luminance(rgb.1)
+        + 0.0722 * channel_luminance(rgb.2)
+}
+
+pub fn contrast_ratio(a: (u8, u8, u8), b: (u8, u8, u8)) -> f32 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+pub fn blend(fg: (u8, u8, u8), alpha: f32, bg: (u8, u8, u8)) -> (u8, u8, u8) {
+    let a = alpha.clamp(0.0, 1.0);
+    let mix = |f: u8, b: u8| {
+        (f as f32 * a + b as f32 * (1.0 - a))
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    (mix(fg.0, bg.0), mix(fg.1, bg.1), mix(fg.2, bg.2))
+}
+
+pub fn card_surface(bg: (u8, u8, u8), scrim: f32) -> (u8, u8, u8) {
+    let under = blend((255, 255, 255), scrim, bg);
+    let glass = blend(GLASS_RGB, GLASS_ALPHA, under);
+    blend(GLASS_TINT, GLASS_TINT_ALPHA, glass)
+}
+
+pub fn card_body_ratio(bg: (u8, u8, u8), scrim: f32) -> f32 {
+    let surface = card_surface(bg, scrim);
+    CARD_BODY_INKS
+        .iter()
+        .map(|ink| ink.contrast(surface))
+        .fold(f32::MAX, f32::min)
+}
+
+pub fn card_large_ratio(bg: (u8, u8, u8), scrim: f32) -> f32 {
+    CARD_INK.contrast(card_surface(bg, scrim))
+}
+
+pub fn scrim_for_backdrop(bg: (u8, u8, u8)) -> f32 {
+    let steps = (1.0 / SCRIM_STEP).round() as u32;
+    for i in 0..=steps {
+        let scrim = i as f32 * SCRIM_STEP;
+        if card_body_ratio(bg, scrim) >= BODY_TARGET && card_large_ratio(bg, scrim) >= LARGE_TARGET
+        {
+            return scrim;
+        }
+    }
+    1.0
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tone {
     Normal,
@@ -139,6 +250,7 @@ pub struct DetailRow {
 }
 
 /// 代理状态（从 `probe::ProbePayload` 归一化，便于纯逻辑单测）。
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ProxyStatus<'a> {
     /// 加速器正在加速（`accelerating[0]`）。
@@ -156,6 +268,7 @@ pub enum ProxyStatus<'a> {
 }
 
 /// 底栏 `.foot` 的代理值（`Watt 加速中` / `23 ms` / `暂停` / `不通` / `Watt 未加速` / `未启用`）。
+#[allow(dead_code)]
 pub fn proxy_foot(s: ProxyStatus<'_>) -> (String, Tone) {
     match s {
         ProxyStatus::Accelerating(a) => (format!("{a} 加速中"), Tone::Normal),
@@ -168,6 +281,7 @@ pub fn proxy_foot(s: ProxyStatus<'_>) -> (String, Tone) {
 }
 
 /// 详情第 5 格的代理值（`加速中` / `23 ms` / `暂停` / `不通` / `未加速` / `未启用`）。
+#[allow(dead_code)]
 pub fn proxy_detail(s: ProxyStatus<'_>) -> (String, Tone) {
     match s {
         ProxyStatus::Accelerating(_) => ("加速中".to_string(), Tone::Normal),
@@ -364,5 +478,71 @@ mod tests {
         assert_eq!(format_rate(0.0), ("0.0".to_string(), "MB/s".to_string()));
         assert_eq!(format_rate(148.0 * 1024.0).0, "148");
         assert_eq!(format_rate(2.94 * 1048576.0).0, "2.9");
+    }
+
+    #[test]
+    fn wcag_contrast_matches_reference_values() {
+        assert!(close(contrast_ratio((0, 0, 0), (255, 255, 255)), 21.0));
+        assert!(close(contrast_ratio((255, 255, 255), (255, 255, 255)), 1.0));
+        assert!(close(
+            contrast_ratio((0x77, 0x77, 0x77), (255, 255, 255)),
+            4.478
+        ));
+        assert!(close(relative_luminance((255, 255, 255)), 1.0));
+        assert!(close(relative_luminance((0, 0, 0)), 0.0));
+    }
+
+    #[test]
+    fn ink_over_is_opaque_at_full_alpha() {
+        assert_eq!(blend((10, 20, 30), 1.0, (200, 200, 200)), (10, 20, 30));
+        assert_eq!(blend((10, 20, 30), 0.0, (200, 200, 200)), (200, 200, 200));
+        assert_eq!(blend((0, 0, 0), 0.5, (200, 200, 200)), (100, 100, 100));
+        assert_eq!(CARD_INK.over((255, 255, 255)), (37, 40, 44));
+    }
+
+    #[test]
+    fn card_palette_clears_the_floor_on_white() {
+        for ink in CARD_BODY_INKS {
+            assert!(
+                ink.contrast((255, 255, 255)) >= BODY_FLOOR,
+                "{ink:?} on white"
+            );
+        }
+        assert!(CARD_INK.contrast((255, 255, 255)) >= LARGE_FLOOR);
+    }
+
+    #[test]
+    fn scrim_stays_off_for_bright_backdrops() {
+        assert_eq!(scrim_for_backdrop((255, 255, 255)), 0.0);
+        assert_eq!(scrim_for_backdrop((240, 240, 240)), 0.0);
+    }
+
+    #[test]
+    fn scrim_lifts_dark_backdrops_over_both_floors() {
+        for bg in [(0, 0, 0), (30, 30, 30), (128, 128, 128), (240, 240, 240)] {
+            let scrim = scrim_for_backdrop(bg);
+            assert!(scrim <= 1.0, "{bg:?} scrim={scrim}");
+            assert!(
+                card_body_ratio(bg, scrim) >= BODY_TARGET,
+                "{bg:?} scrim={scrim}"
+            );
+            assert!(
+                card_large_ratio(bg, scrim) >= LARGE_TARGET,
+                "{bg:?} scrim={scrim}"
+            );
+        }
+        assert!(scrim_for_backdrop((0, 0, 0)) >= 0.8);
+        assert!(scrim_for_backdrop((30, 30, 30)) >= scrim_for_backdrop((240, 240, 240)));
+    }
+
+    #[test]
+    fn scrim_brightens_the_surface_monotonically() {
+        let mut last = 0.0;
+        for i in 0..=10 {
+            let scrim = i as f32 / 10.0;
+            let l = relative_luminance(card_surface((0, 0, 0), scrim));
+            assert!(l >= last - 1e-4, "scrim={scrim} luminance={l}");
+            last = l;
+        }
     }
 }

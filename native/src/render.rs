@@ -5,7 +5,7 @@
 //! antialiases geometry in software and lets DirectWrite shape CJK + Latin with
 //! grayscale AA (ClearType is unusable on a transparent surface).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use windows::core::{Interface, Result, PCWSTR};
 use windows::Win32::Foundation::RECT;
@@ -83,6 +83,15 @@ fn c(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     }
 }
 
+fn ink(i: card::Ink) -> D2D1_COLOR_F {
+    c(i.rgb.0, i.rgb.1, i.rgb.2, i.alpha)
+}
+
+fn shade(rgb: (u8, u8, u8), k: f32) -> (u8, u8, u8) {
+    let m = |v: u8| (v as f32 * k).round().clamp(0.0, 255.0) as u8;
+    (m(rgb.0), m(rgb.1), m(rgb.2))
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -136,14 +145,13 @@ pub struct Renderer {
     b_ink: ID2D1SolidColorBrush,
     b_ink2: ID2D1SolidColorBrush,
     b_ink3: ID2D1SolidColorBrush,
-    b_ink6: ID2D1SolidColorBrush,
-    b_ink55: ID2D1SolidColorBrush,
     b_hair72: ID2D1SolidColorBrush,
     b_hair85: ID2D1SolidColorBrush,
     b_dot: ID2D1SolidColorBrush,
     b_base: ID2D1SolidColorBrush,
     b_warn: ID2D1SolidColorBrush,
     b_err: ID2D1SolidColorBrush,
+    b_scrim: ID2D1SolidColorBrush,
     /// 9 档玻璃亮度（0=普通，8=`.card:hover`），按 hover 时间轴量化选择。
     glass: Vec<ID2D1LinearGradientBrush>,
     b_hl1: ID2D1RadialGradientBrush,
@@ -158,9 +166,14 @@ pub struct Renderer {
     icon_wifi_slash: ID2D1PathGeometry,
     icon_bolt: ID2D1PathGeometry,
 
-    pill_normal: Pill,
-    pill_hot: Pill,
-    pill_active: Pill,
+    theme: Cell<island::IslandTheme>,
+    dot_mark: Cell<Option<island::DotMark>>,
+    scrim: Cell<f32>,
+    i_surface: ID2D1SolidColorBrush,
+    i_rim: ID2D1SolidColorBrush,
+    i_primary: ID2D1SolidColorBrush,
+    i_secondary: ID2D1SolidColorBrush,
+    i_tertiary: ID2D1SolidColorBrush,
     /// 胶囊静态层：玻璃 + 文字 + 发丝画进一张独立 DIB（内容/悬停变化才重画）。
     /// 呼吸帧用 GDI BitBlt 把它整块拷回主 DIB，不再走 D2D。
     island_static: RefCell<Option<IslandStatic>>,
@@ -186,6 +199,7 @@ struct DotTiles {
 
 struct CardBg {
     mix: usize,
+    scrim: u8,
     target: ID2D1BitmapRenderTarget,
     bitmap: ID2D1Bitmap,
 }
@@ -197,15 +211,6 @@ struct ChartCache {
     line: ID2D1LinearGradientBrush,
     area: ID2D1LinearGradientBrush,
     base: ID2D1SolidColorBrush,
-}
-
-/// `.pillbg` 的三层材质：172° 主渐变 + 左上/右上两团径向高光。
-/// 亮度滤镜（hover 1.05 / active .965）在 CSS 里是整层 RGB 乘法，
-/// 这里预生成三套 stop，切换时直接换笔刷，避免逐帧重建。
-struct Pill {
-    base: ID2D1LinearGradientBrush,
-    r1: ID2D1RadialGradientBrush,
-    r2: ID2D1RadialGradientBrush,
 }
 
 impl Renderer {
@@ -311,36 +316,30 @@ impl Renderer {
             })?;
         }
 
-        let b_ink = unsafe { rt.CreateSolidColorBrush(&c(18, 21, 26, 0.92), None)? };
-        let b_ink2 = unsafe { rt.CreateSolidColorBrush(&c(18, 21, 26, 0.64), None)? };
-        let b_ink3 = unsafe { rt.CreateSolidColorBrush(&c(18, 21, 26, 0.50), None)? };
-        let b_ink6 = unsafe { rt.CreateSolidColorBrush(&c(18, 21, 26, 0.60), None)? };
-        let b_ink55 = unsafe { rt.CreateSolidColorBrush(&c(18, 21, 26, 0.55), None)? };
+        let b_ink = unsafe { rt.CreateSolidColorBrush(&ink(card::CARD_INK), None)? };
+        let b_ink2 = unsafe { rt.CreateSolidColorBrush(&ink(card::CARD_INK_SECONDARY), None)? };
+        let b_ink3 = unsafe { rt.CreateSolidColorBrush(&ink(card::CARD_INK_TERTIARY), None)? };
         let b_hair72 = unsafe { rt.CreateSolidColorBrush(&c(255, 255, 255, 0.72), None)? };
         let b_hair85 = unsafe { rt.CreateSolidColorBrush(&c(255, 255, 255, 0.85), None)? };
         let b_dot = unsafe { rt.CreateSolidColorBrush(&c(52, 199, 89, 1.0), None)? };
         let b_base = unsafe { rt.CreateSolidColorBrush(&c(18, 21, 26, 0.10), None)? };
-        let b_warn = unsafe { rt.CreateSolidColorBrush(&c(196, 106, 0, 1.0), None)? };
-        let b_err = unsafe { rt.CreateSolidColorBrush(&c(255, 59, 48, 1.0), None)? };
-
-        let pill_normal = Self::pill(
-            &rt,
-            w as f32,
-            h as f32,
-            island::glass_brightness(false, false),
-        )?;
-        let pill_hot = Self::pill(
-            &rt,
-            w as f32,
-            h as f32,
-            island::glass_brightness(true, false),
-        )?;
-        let pill_active = Self::pill(
-            &rt,
-            w as f32,
-            h as f32,
-            island::glass_brightness(false, true),
-        )?;
+        let b_warn = unsafe { rt.CreateSolidColorBrush(&ink(card::CARD_WARN), None)? };
+        let b_err = unsafe { rt.CreateSolidColorBrush(&ink(card::CARD_ERROR), None)? };
+        let b_scrim = unsafe { rt.CreateSolidColorBrush(&c(255, 255, 255, 1.0), None)? };
+        let i_surface = unsafe { rt.CreateSolidColorBrush(&c(247, 248, 250, 1.0), None)? };
+        let i_rim = unsafe { rt.CreateSolidColorBrush(&c(18, 21, 26, 0.10), None)? };
+        let i_primary = unsafe {
+            let p = island::IslandTheme::Light.palette();
+            rt.CreateSolidColorBrush(&c(p.primary.0, p.primary.1, p.primary.2, 1.0), None)?
+        };
+        let i_secondary = unsafe {
+            let p = island::IslandTheme::Light.palette();
+            rt.CreateSolidColorBrush(&c(p.secondary.0, p.secondary.1, p.secondary.2, 1.0), None)?
+        };
+        let i_tertiary = unsafe {
+            let p = island::IslandTheme::Light.palette();
+            rt.CreateSolidColorBrush(&c(p.tertiary.0, p.tertiary.1, p.tertiary.2, 1.0), None)?
+        };
 
         // `.card` 的 172° 玻璃：普通/悬停两套 stop 之间插 9 档，hover 时逐帧量化。
         let (gs, ge) = Self::linear_172(w as f32, h as f32);
@@ -486,14 +485,13 @@ impl Renderer {
             b_ink,
             b_ink2,
             b_ink3,
-            b_ink6,
-            b_ink55,
             b_hair72,
             b_hair85,
             b_dot,
             b_base,
             b_warn,
             b_err,
+            b_scrim,
             glass,
             b_hl1,
             b_hl2,
@@ -504,9 +502,14 @@ impl Renderer {
             icon_wifi,
             icon_wifi_slash,
             icon_bolt,
-            pill_normal,
-            pill_hot,
-            pill_active,
+            theme: Cell::new(island::IslandTheme::Light),
+            dot_mark: Cell::new(None),
+            scrim: Cell::new(0.0),
+            i_surface,
+            i_rim,
+            i_primary,
+            i_secondary,
+            i_tertiary,
             island_static: RefCell::new(None),
             dot_tiles: RefCell::new(None),
             chart: RefCell::new(None),
@@ -537,6 +540,20 @@ impl Renderer {
             .as_ref()
             .map(|c| font::family_weights(c, family))
             .unwrap_or_default()
+    }
+
+    pub fn set_theme(&self, theme: island::IslandTheme) {
+        self.theme.set(theme);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_dot_mark(&self, mark: Option<island::DotMark>) {
+        self.dot_mark.set(mark);
+    }
+
+    pub fn set_backdrop(&self, backdrop: Option<(u8, u8, u8)>) {
+        let scrim = backdrop.map(card::scrim_for_backdrop).unwrap_or(0.0);
+        self.scrim.set(scrim);
     }
 
     fn fmt(
@@ -635,46 +652,8 @@ impl Renderer {
         ]
     }
 
-    fn stop(pos: f32, r: u8, g: u8, b: u8, a: f32, brightness: f32) -> D2D1_GRADIENT_STOP {
-        let m = |v: u8| (v as f32 * brightness).round().clamp(0.0, 255.0) as u8;
-        D2D1_GRADIENT_STOP {
-            position: pos,
-            color: c(m(r), m(g), m(b), a),
-        }
-    }
-
-    /// `.pillbg` 的三层渐变（色相压中性灰 + 两团白高光），按亮度滤镜预生成。
-    fn pill(rt: &ID2D1RenderTarget, w: f32, h: f32, brightness: f32) -> Result<Pill> {
-        let (start, end) = Self::linear_172(w, h);
-        let base_stops = [
-            Self::stop(0.0, 243, 245, 248, 0.36, brightness),
-            Self::stop(0.46, 230, 233, 239, 0.22, brightness),
-            Self::stop(1.0, 221, 225, 232, 0.26, brightness),
-        ];
-        let r1_stops = [
-            Self::stop(0.0, 255, 255, 255, 0.28, brightness),
-            Self::stop(0.58, 255, 255, 255, 0.0, brightness),
-            Self::stop(1.0, 255, 255, 255, 0.0, brightness),
-        ];
-        let r2_stops = [
-            Self::stop(0.0, 255, 255, 255, 0.16, brightness),
-            Self::stop(0.62, 255, 255, 255, 0.0, brightness),
-            Self::stop(1.0, 255, 255, 255, 0.0, brightness),
-        ];
-        Ok(Pill {
-            base: Self::grad(rt, &base_stops, start, end)?,
-            r1: Self::radial(
-                rt,
-                &r1_stops,
-                Vector2::new(w * 0.18, -h * 0.12),
-                w * 1.2,
-                h * 0.9,
-            )?,
-            r2: Self::radial(rt, &r2_stops, Vector2::new(w, 0.0), w * 0.9, h * 0.7)?,
-        })
-    }
-
     /// 35px 连续曲率卡片轮廓：四角超椭圆（分段三次贝塞尔），四边直线。
+    #[allow(clippy::too_many_arguments)]
     fn squircle_geometry(
         factory: &ID2D1Factory,
         x0: f32,
@@ -900,6 +879,7 @@ impl Renderer {
     }
 
     /// 按基线画单行文本，返回宽度。
+    #[allow(clippy::too_many_arguments)]
     fn draw_baseline(
         &self,
         text: &str,
@@ -931,6 +911,7 @@ impl Renderer {
     }
 
     /// 单行文本按视觉行高垂直居中（对照 flex align-items:center）。
+    #[allow(clippy::too_many_arguments)]
     fn draw_text_vcentered(
         &self,
         rt: &ID2D1RenderTarget,
@@ -976,7 +957,7 @@ impl Renderer {
     }
 
     /// 呼吸灯：实心圆 + 6 层同心圆近似 box-shadow 光晕。
-    fn draw_dot(&self, cx: f32, cy: f32, dot: &DotPaint) -> Result<()> {
+    fn draw_dot(&self, cx: f32, cy: f32, dot: &DotPaint, mark: island::DotMark) -> Result<()> {
         let alpha = dot.alpha.clamp(0.0, 1.0);
         let (r, g, b) = dot.rgb;
         let core = self.p(3.0) * dot.scale;
@@ -998,14 +979,43 @@ impl Renderer {
                 );
             }
             self.b_dot.SetColor(&c(r, g, b, alpha));
-            self.rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: Vector2::new(cx, cy),
-                    radiusX: core,
-                    radiusY: core,
-                },
-                &self.b_dot,
-            );
+            match mark {
+                island::DotMark::Solid => {
+                    self.rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2::new(cx, cy),
+                            radiusX: core,
+                            radiusY: core,
+                        },
+                        &self.b_dot,
+                    );
+                }
+                island::DotMark::Bar => {
+                    self.rt.FillRectangle(
+                        &D2D_RECT_F {
+                            left: cx - core * 1.05,
+                            top: cy - core * 0.38,
+                            right: cx + core * 1.05,
+                            bottom: cy + core * 0.38,
+                        },
+                        &self.b_dot,
+                    );
+                }
+                island::DotMark::Diamond => {
+                    let h = core * 1.15;
+                    let stroke = self.p(1.5);
+                    let pts = [
+                        Vector2::new(cx, cy - h),
+                        Vector2::new(cx + h, cy),
+                        Vector2::new(cx, cy + h),
+                        Vector2::new(cx - h, cy),
+                    ];
+                    for i in 0..4 {
+                        self.rt
+                            .DrawLine(pts[i], pts[(i + 1) % 4], &self.b_dot, stroke, None);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1393,8 +1403,9 @@ impl Renderer {
     /// 静态卡片底：5 层玻璃 + 内发丝。软件 D2D 的 radial/linear 渐变全表面
     /// 填充约 4–5 ms，缓存成位图后每帧只剩一次 DrawBitmap。
     fn ensure_card_bg(&self, mix: usize) -> Result<()> {
+        let scrim = (self.scrim.get().clamp(0.0, 1.0) * 64.0).ceil() as u8;
         if let Some(b) = self.card_bg.borrow().as_ref() {
-            if b.mix == mix {
+            if b.mix == mix && b.scrim == scrim {
                 return Ok(());
             }
         }
@@ -1415,6 +1426,7 @@ impl Renderer {
             let bitmap = unsafe { target.GetBitmap()? };
             *cache = Some(CardBg {
                 mix: usize::MAX,
+                scrim: u8::MAX,
                 target,
                 bitmap,
             });
@@ -1425,6 +1437,11 @@ impl Renderer {
             target.BeginDraw();
             target.Clear(Some(&c(0, 0, 0, 0.0)));
             target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            if scrim > 0 {
+                Self::set_alpha(&self.b_scrim, scrim as f32 / 64.0);
+                target.FillGeometry(&self.card_path, &self.b_scrim, None);
+                Self::set_alpha(&self.b_scrim, 1.0);
+            }
             target.FillGeometry(&self.card_path, &self.glass[mix], None);
             target.FillGeometry(&self.card_path, &self.b_hl1, None);
             target.FillGeometry(&self.card_path, &self.b_hl2, None);
@@ -1442,6 +1459,7 @@ impl Renderer {
         }
         b.bitmap = unsafe { target.GetBitmap()? };
         b.mix = mix;
+        b.scrim = scrim;
         Ok(())
     }
 
@@ -1589,7 +1607,7 @@ impl Renderer {
             &self.f_state,
             right - state_w,
             cy,
-            &self.b_ink6,
+            &self.b_ink3,
             false,
             self.p(0.022),
         )?;
@@ -1738,7 +1756,7 @@ impl Renderer {
                 Self::set_alpha(label_brush, alpha);
                 Self::set_alpha(value_brush, alpha);
                 self.draw_baseline(
-                    &cell.label,
+                    cell.label,
                     &self.f_cell,
                     col_left,
                     y,
@@ -1850,18 +1868,25 @@ impl Renderer {
         Ok(())
     }
 
-    fn island_static_key(f: &Frame) -> String {
+    fn island_static_key(&self, f: &Frame) -> String {
         // 内容不透明度按 1/16 量化：形变进出场时静态层要跟着淡，但不能每帧重画。
         let ca = (f.content_alpha.clamp(0.0, 1.0) * 16.0).round() as u8;
         format!(
-            "{}|{}|{}|{}|{}|{}|{}",
-            f.down_value, f.down_unit, f.up_value, f.up_unit, f.hover, f.active, ca
+            "{}|{}|{}|{}|{}|{}|{}|{}",
+            f.down_value,
+            f.down_unit,
+            f.up_value,
+            f.up_unit,
+            f.hover,
+            f.active,
+            self.theme.get() as u8,
+            ca
         )
     }
 
     /// 内容/悬停/按下没变时复用上一张静态 DIB；变了才重画一次。
     fn ensure_island_static(&self, f: &Frame) -> Result<(HDC, f32)> {
-        let key = Self::island_static_key(f);
+        let key = self.island_static_key(f);
         if let Some(c) = self.island_static.borrow().as_ref() {
             if c.key == key {
                 return Ok((c.surface.mem_dc, c.dot_cx));
@@ -1897,13 +1922,8 @@ impl Renderer {
             radiusX: radius,
             radiusY: radius,
         };
-        let pill = if f.active {
-            &self.pill_active
-        } else if f.hover {
-            &self.pill_hot
-        } else {
-            &self.pill_normal
-        };
+        let palette = self.theme.get().palette();
+        let surf = shade(palette.surface, island::glass_brightness(f.hover, f.active));
         let rect = RECT {
             left: 0,
             top: 0,
@@ -1920,9 +1940,9 @@ impl Renderer {
                 self.rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 self.rt
                     .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                self.rt.FillRoundedRectangle(&body, &pill.base);
-                self.rt.FillRoundedRectangle(&body, &pill.r1);
-                self.rt.FillRoundedRectangle(&body, &pill.r2);
+                self.i_surface
+                    .SetColor(&c(surf.0, surf.1, surf.2, palette.surface_alpha));
+                self.rt.FillRoundedRectangle(&body, &self.i_surface);
             }
 
             // 形变进出场：迷你数字与发丝随 content_alpha 淡入淡出，形状不动。
@@ -1972,7 +1992,7 @@ impl Renderer {
                 &self.f_mdown,
                 x,
                 cy,
-                &self.b_ink,
+                &self.i_primary,
                 true,
                 -0.3 * self.scale,
             )?;
@@ -1983,12 +2003,21 @@ impl Renderer {
                 &self.f_munit,
                 x,
                 cy,
-                &self.b_ink6,
+                &self.i_secondary,
                 false,
                 0.0,
             )?;
             x += unit_w + gap;
-            self.draw_text_vcentered(&self.rt, &up, &self.f_mup, x, cy, &self.b_ink55, true, 0.0)?;
+            self.draw_text_vcentered(
+                &self.rt,
+                &up,
+                &self.f_mup,
+                x,
+                cy,
+                &self.i_tertiary,
+                true,
+                0.0,
+            )?;
 
             // 内发丝：0.5px 白 .72 描边 + 顶部 0.5px 白 .85 高光。
             let inset = self.p(0.25);
@@ -2003,15 +2032,14 @@ impl Renderer {
                 radiusY: (radius - inset).max(0.0),
             };
             unsafe {
+                self.i_rim.SetColor(&c(
+                    palette.rim.0,
+                    palette.rim.1,
+                    palette.rim.2,
+                    palette.rim_alpha,
+                ));
                 self.rt
-                    .DrawRoundedRectangle(&rim, &self.b_hair72, self.p(0.5), None);
-                self.rt.DrawLine(
-                    Vector2::new(radius, inset),
-                    Vector2::new(w - radius, inset),
-                    &self.b_hair85,
-                    self.p(0.5),
-                    None,
-                );
+                    .DrawRoundedRectangle(&rim, &self.i_rim, self.p(0.5), None);
                 if layer.is_some() {
                     self.rt.PopLayer();
                 }
@@ -2025,9 +2053,19 @@ impl Renderer {
         result
     }
 
+    fn dot_mark(&self, dot: &DotPaint) -> island::DotMark {
+        self.dot_mark
+            .get()
+            .unwrap_or_else(|| island::DotMark::from_rgb(dot.rgb))
+    }
+
     /// 预渲染 32 个呼吸相位帧（颜色/光晕变了才重画），存成一条位图。
     fn ensure_dot_tiles(&self, dot: &DotPaint) -> Result<()> {
-        let key = format!("{},{},{},{:.3}", dot.rgb.0, dot.rgb.1, dot.rgb.2, dot.glow);
+        let mark = self.dot_mark(dot);
+        let key = format!(
+            "{},{},{},{:.3},{}",
+            dot.rgb.0, dot.rgb.1, dot.rgb.2, dot.glow, mark as u8
+        );
         let blur = if dot.glow > 0.4 { 6.0 } else { 5.0 };
         let tile = ((3.0 + blur) * 2.0 * self.scale).ceil() as i32 + 2;
         {
@@ -2080,6 +2118,7 @@ impl Renderer {
                         scale,
                         phase: i,
                     },
+                    mark,
                 )?;
             }
             unsafe {
@@ -2179,6 +2218,7 @@ impl Renderer {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn dimensions(&self) -> (f32, f32) {
         (self.w, self.h)
     }
