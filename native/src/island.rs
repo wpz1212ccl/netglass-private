@@ -11,16 +11,20 @@ use crate::facts::{SystemTheme, ThemeChoice};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DotColor {
     Green,
+    Yellow,
     Orange,
     Red,
+    Grey,
 }
 
 impl DotColor {
     pub fn rgb(self) -> (u8, u8, u8) {
         match self {
             DotColor::Green => (0x34, 0xC7, 0x59),
+            DotColor::Yellow => (0xFF, 0xD6, 0x0A),
             DotColor::Orange => (0xFF, 0x9F, 0x0A),
             DotColor::Red => (0xFF, 0x3B, 0x30),
+            DotColor::Grey => (0x9A, 0xA1, 0xAA),
         }
     }
 
@@ -28,8 +32,10 @@ impl DotColor {
     pub fn glow(self) -> f32 {
         match self {
             DotColor::Green => 0.35,
+            DotColor::Yellow => 0.5,
             DotColor::Orange => 0.5,
             DotColor::Red => 0.5,
+            DotColor::Grey => 0.0,
         }
     }
 }
@@ -244,15 +250,23 @@ impl DotMark {
     pub fn of(color: DotColor) -> Self {
         match color {
             DotColor::Green => Self::Solid,
+            DotColor::Yellow => Self::Bar,
             DotColor::Orange => Self::Bar,
             DotColor::Red => Self::Diamond,
+            DotColor::Grey => Self::Solid,
         }
     }
 
     pub fn from_rgb(rgb: (u8, u8, u8)) -> Self {
         let mut best = DotColor::Green;
         let mut best_d = u32::MAX;
-        for color in [DotColor::Green, DotColor::Orange, DotColor::Red] {
+        for color in [
+            DotColor::Green,
+            DotColor::Yellow,
+            DotColor::Orange,
+            DotColor::Red,
+            DotColor::Grey,
+        ] {
             let c = color.rgb();
             let dr = c.0 as i32 - rgb.0 as i32;
             let dg = c.1 as i32 - rgb.1 as i32;
@@ -417,11 +431,27 @@ mod tests {
 
     #[test]
     fn dot_mark_recovers_the_status_from_tint_rgb() {
-        for color in [DotColor::Green, DotColor::Orange, DotColor::Red] {
+        for color in [
+            DotColor::Green,
+            DotColor::Yellow,
+            DotColor::Orange,
+            DotColor::Red,
+            DotColor::Grey,
+        ] {
             assert_eq!(DotMark::from_rgb(color.rgb()), DotMark::of(color));
         }
         assert_eq!(DotMark::from_rgb((52, 199, 89)), DotMark::Solid);
         assert_eq!(DotMark::from_rgb((255, 59, 48)), DotMark::Diamond);
+        assert_eq!(
+            DotMark::of(DotColor::Yellow),
+            DotMark::Bar,
+            "琥珀色与橙色同用警示条，红色仍是菱形"
+        );
+        assert_eq!(
+            DotMark::from_rgb(DotColor::Grey.rgb()),
+            DotMark::Solid,
+            "灰色是中性实心点，不能落回某个工作色"
+        );
     }
 
     #[test]

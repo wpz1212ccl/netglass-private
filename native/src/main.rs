@@ -1741,9 +1741,17 @@ impl App {
         if self.drag.is_none() && !self.gestures.pressed() {
             return;
         }
+        let dragged = self.drag.map(|_| self.drag_mode);
         self.drag = None;
         self.gestures.capture_lost();
         self.kill_hover_intent();
+        if let Some(mode_now) = dragged {
+            if mode_now != mode::UiMode::Hidden {
+                if let Some(target) = self.target_of(mode_now) {
+                    anim::animate_to(target, mode::motion_for(mode_now));
+                }
+            }
+        }
         if self.active {
             self.active = false;
             if self.visible && self.morph.is_none() {
@@ -1790,11 +1798,12 @@ impl App {
         let Some(monitor) = monitor else {
             return;
         };
-        let base_w = (mode::ISLAND_W * self.scale as f64).round() as i32;
-        let base_h = (mode::ISLAND_H * self.scale as f64).round() as i32;
+        let scale = monitor.scale();
+        let base_w = (mode::ISLAND_W * scale as f64).round() as i32;
+        let base_h = (mode::ISLAND_H * scale as f64).round() as i32;
         let base = anim::Rect::new(cur.x + (cur.w - base_w) / 2, cur.y, base_w, base_h);
-        let settled = settle_rect(base, monitor.work, self.scale, self.cfg.snap);
-        let dip = custom_dip(settled, monitor.work, self.scale);
+        let settled = settle_rect(base, monitor.work, scale, self.cfg.snap);
+        let dip = custom_dip(settled, monitor.work, scale);
         self.cfg.island.anchor = config::Anchor::Custom;
         self.cfg.island.monitor = Some(monitor.device.clone());
         self.cfg.island.x = Some(dip.0.round() as i32);
@@ -1841,8 +1850,9 @@ impl App {
         };
         let clamped = geometry::clamp_into(presented, monitor.work);
         let island_mode = self.effective_mode() == mode::UiMode::Island;
-        let base_w = (mode::ISLAND_W * self.scale as f64).round() as i32;
-        let base_h = (mode::ISLAND_H * self.scale as f64).round() as i32;
+        let monitor_scale = monitor.scale();
+        let base_w = (mode::ISLAND_W * monitor_scale as f64).round() as i32;
+        let base_h = (mode::ISLAND_H * monitor_scale as f64).round() as i32;
         let base = if island_mode {
             anim::Rect::new(
                 clamped.x + (clamped.w - base_w) / 2,
@@ -1858,7 +1868,7 @@ impl App {
                 *work = Some(monitor.work);
             }
             self.cfg.island.monitor = Some(monitor.device.clone());
-            let dip = custom_dip(base, monitor.work, self.scale);
+            let dip = custom_dip(base, monitor.work, monitor_scale);
             if let Ok(mut custom) = ISLAND_CUSTOM.lock() {
                 *custom = Some((dip.0.round(), dip.1.round()));
             }
@@ -1986,6 +1996,10 @@ fn startup_warmup_ms(silent: bool, start_delay_sec: u32) -> u64 {
     }
 }
 
+fn should_post_mode(want: mode::UiMode, silent_pending: bool) -> bool {
+    want == mode::UiMode::Hidden || mode::show_on_decide(want, silent_pending)
+}
+
 fn probe_log_key(view: &view::ViewState) -> String {
     let kind = match &view.accelerator {
         view::AcceleratorState::HostsResidue => "hosts-residue".to_string(),
@@ -1998,6 +2012,7 @@ fn probe_log_key(view: &view::ViewState) -> String {
         view::AcceleratorState::Paused => "paused".to_string(),
         view::AcceleratorState::Stale(_) => "stale".to_string(),
         view::AcceleratorState::Off => "off".to_string(),
+        view::AcceleratorState::Unknown => "unknown".to_string(),
     };
     let error = view
         .probe_error
@@ -2049,7 +2064,17 @@ fn tone_of(tone: view::Tone) -> card::Tone {
 fn dot_of(state: &view::AcceleratorState) -> island::DotColor {
     match state {
         view::AcceleratorState::Accelerating(name) => island::dot_color(std::slice::from_ref(name)),
-        _ => island::dot_color(&[]),
+        view::AcceleratorState::HostsResidue | view::AcceleratorState::ProxyBlocked => {
+            island::DotColor::Red
+        }
+        view::AcceleratorState::AcceleratingUnverified
+        | view::AcceleratorState::NotAccelerating(_)
+        | view::AcceleratorState::ProxyConfiguredNoEndpoint => island::DotColor::Yellow,
+        view::AcceleratorState::ProxyOk(_) => island::DotColor::Green,
+        view::AcceleratorState::Paused
+        | view::AcceleratorState::Stale(_)
+        | view::AcceleratorState::Off
+        | view::AcceleratorState::Unknown => island::DotColor::Grey,
     }
 }
 
@@ -2348,6 +2373,21 @@ fn startup_scale(cfg: &config::Config, displays: &geometry::Displays) -> f32 {
     startup_monitor(cfg, displays)
         .map(|monitor| monitor.scale())
         .unwrap_or_else(window::dpi_scale)
+}
+
+fn island_monitor_scale(cfg: &config::Config, displays: &geometry::Displays) -> f32 {
+    island_monitor(cfg, displays)
+        .map(|monitor| monitor.scale())
+        .unwrap_or_else(window::dpi_scale)
+}
+
+fn work_scale(displays: &geometry::Displays, work: anim::Rect, fallback: f32) -> f32 {
+    displays
+        .monitors
+        .iter()
+        .find(|monitor| monitor.work == work)
+        .map(|monitor| monitor.scale())
+        .unwrap_or(fallback)
 }
 
 fn hover_rate(entering: bool) -> f64 {
@@ -3169,11 +3209,11 @@ fn run(args: &[String]) -> Result<()> {
     let _ = obs::init(&config::dir());
     obs::install_panic_hook(env!("CARGO_PKG_VERSION"), env!("NETGLASS_BUILD_COMMIT"));
     let displays = geometry_displays();
-    let (app_cfg, migrated) = config::load_or_migrate(&display_infos(&displays));
+    let (app_cfg, migrated, load_failed) = config::load_or_migrate(&display_infos(&displays));
     let scale = startup_scale(&app_cfg, &displays);
     anim::set_reduced_motion(!client_area_animation_enabled());
     let want_locked = app_cfg.locked.unwrap_or(false);
-    let want_autostart = app_cfg.autostart.unwrap_or(true);
+    let want_autostart = !load_failed && app_cfg.autostart.unwrap_or(true);
     let hide_on_fullscreen = app_cfg.hide_on_fullscreen;
     let start_delay_sec = app_cfg.start_delay_sec;
     PIN_EXPANDED.store(app_cfg.pin_expanded as u8, Ordering::Relaxed);
@@ -3184,7 +3224,7 @@ fn run(args: &[String]) -> Result<()> {
     let settings = Arc::new(Mutex::new(settings_of(&app_cfg)));
 
     log_boot(&format!(
-        "boot args={args:?} silent={silent} scale={scale} dpi={} screen={}x{} mode={mode_override:?} start_delay={start_delay_sec} config={app_cfg:?} migrated={migrated} reduced_motion={}",
+        "boot args={args:?} silent={silent} scale={scale} dpi={} screen={}x{} mode={mode_override:?} start_delay={start_delay_sec} config={app_cfg:?} migrated={migrated} load_failed={load_failed} reduced_motion={}",
         unsafe { GetDpiForSystem() },
         screen.w,
         screen.h,
@@ -3202,6 +3242,11 @@ fn run(args: &[String]) -> Result<()> {
     let island_work = island_monitor(&app_cfg, &displays)
         .map(|monitor| monitor.work)
         .unwrap_or(work);
+    let island_scale = if app_cfg.island.anchor == config::Anchor::Custom {
+        island_monitor_scale(&app_cfg, &displays)
+    } else {
+        scale
+    };
     if let Ok(mut custom) = ISLAND_CUSTOM.lock() {
         *custom = cfg_custom;
     }
@@ -3213,7 +3258,7 @@ fn run(args: &[String]) -> Result<()> {
             geometry_anchor(app_cfg.island.anchor),
             cfg_custom,
             island_work,
-            scale,
+            island_scale,
             None,
         );
         Some((rect.x, rect.y))
@@ -3383,8 +3428,8 @@ fn run(args: &[String]) -> Result<()> {
         cfg: app_cfg,
         settings: Arc::clone(&settings),
         battery: false,
-        tint: island::TintTween::new(dot_override.unwrap_or(island::DotColor::Green)),
-        dot_target: dot_override.unwrap_or(island::DotColor::Green),
+        tint: island::TintTween::new(dot_override.unwrap_or(island::DotColor::Grey)),
+        dot_target: dot_override.unwrap_or(island::DotColor::Grey),
         dot_override,
         breathe_on: false,
         timer_on: false,
@@ -3394,9 +3439,9 @@ fn run(args: &[String]) -> Result<()> {
         state: "—".to_string(),
         wifi: "—".to_string(),
         wifi_ok: false,
-        foot_proxy: "未启用".to_string(),
+        foot_proxy: "未知".to_string(),
         proxy_tone: card::Tone::Warn,
-        detail_proxy: "未启用".to_string(),
+        detail_proxy: "未知".to_string(),
         detail_tone: card::Tone::Warn,
         latency: None,
         link_mbps: None,
@@ -3455,7 +3500,12 @@ fn run(args: &[String]) -> Result<()> {
     log_boot(&format!("boot hotkey={:?}", hotkey.map(|h| h.label)));
 
     // P4-1 托盘：图标从内嵌 PNG 生成；失败也不影响主窗口（菜单可由快捷键兜底）。
-    let tray = tray::Tray::add(hwnd, want_autostart);
+    let autostart_seed = if load_failed {
+        autostart::is_enabled()
+    } else {
+        want_autostart
+    };
+    let tray = tray::Tray::add(hwnd, autostart_seed);
     let tray_ok = tray.added();
     TRAY.with(|slot| *slot.borrow_mut() = Some(tray));
     let menu_hotkey = if tray_ok {
@@ -3470,7 +3520,12 @@ fn run(args: &[String]) -> Result<()> {
     ));
 
     // P4-3 自启：首次运行默认开（对齐现版 want_autostart = cfg.autostart.unwrap_or(true)）。
-    let autostart_cmd = autostart::ensure(want_autostart, &exe_path());
+    let autostart_cmd = if load_failed {
+        log_line("autostart untouched: config load failed");
+        None
+    } else {
+        Some(autostart::ensure(want_autostart, &exe_path()))
+    };
     let autostart_on = autostart::is_enabled();
     log_line(&format!(
         "autostart want={want_autostart} outcome={autostart_cmd:?} registry_on={autostart_on}"
@@ -3491,11 +3546,15 @@ fn run(args: &[String]) -> Result<()> {
         hotkey.map(|h| h.label)
     ));
     // 首次把状态落盘：即便用户没做任何操作，config.json 也会带上当前锁定/自启。
-    APP.with(|a| {
-        if let Some(app) = a.borrow_mut().as_mut() {
-            app.save_config();
-        }
-    });
+    if load_failed {
+        log_line("config save skipped: load failed");
+    } else {
+        APP.with(|a| {
+            if let Some(app) = a.borrow_mut().as_mut() {
+                app.save_config();
+            }
+        });
+    }
 
     // 形变线程：apply 把每帧矩形交给 UI 线程呈现；current 读窗口当前矩形。
     anim::start(
@@ -3663,7 +3722,12 @@ fn run(args: &[String]) -> Result<()> {
                         });
                         (work, fg_info)
                     };
-                    let rect = island_rect_now(anchor, custom, work, layout.scale, fg_info);
+                    let placement_scale = if anchor == geometry::Anchor::Custom {
+                        work_scale(&displays, work, layout.scale)
+                    } else {
+                        layout.scale
+                    };
+                    let rect = island_rect_now(anchor, custom, work, placement_scale, fg_info);
                     let next = Some((rect.x, rect.y));
                     if layout.island_pos != next {
                         layout.island_pos = next;
@@ -3714,7 +3778,7 @@ fn run(args: &[String]) -> Result<()> {
                 if want != current {
                     log_line(&format!("mode {:?} fg={class}", want));
                     MODE.store(mode::mode_code(want), Ordering::Relaxed);
-                    if mode::show_on_decide(want, silent_pending) {
+                    if should_post_mode(want, silent_pending) {
                         window::post(raw, window::WM_APP_MODE);
                     }
                 }
@@ -4300,6 +4364,42 @@ mod integration {
     }
 
     #[test]
+    fn island_custom_position_uses_its_own_monitors_dpi() {
+        let d = displays();
+        let mut cfg = config::Config::default();
+        cfg.island.anchor = config::Anchor::Custom;
+        cfg.island.monitor = Some("\\\\.\\DISPLAY2".to_string());
+        cfg.island.x = Some(40);
+        cfg.island.y = Some(200);
+        assert_eq!(island_monitor_scale(&cfg, &d), 1.5);
+
+        let work = island_monitor(&cfg, &d).unwrap().work;
+        let rect = island_rect_now(
+            geometry::Anchor::Custom,
+            island_dip(&cfg),
+            work,
+            island_monitor_scale(&cfg, &d),
+            None,
+        );
+        assert_eq!((rect.x, rect.y), (2100, 300));
+        assert_eq!(
+            custom_dip(rect, work, island_monitor_scale(&cfg, &d)),
+            (40.0, 200.0)
+        );
+    }
+
+    #[test]
+    fn work_scale_matches_the_monitor_owning_the_work_area() {
+        let d = displays();
+        assert_eq!(
+            work_scale(&d, anim::Rect::new(2040, 0, 2440, 1400), 1.0),
+            1.5
+        );
+        assert_eq!(work_scale(&d, anim::Rect::new(0, 0, 1920, 1040), 1.5), 1.0);
+        assert_eq!(work_scale(&d, anim::Rect::new(5, 5, 10, 10), 1.25), 1.25);
+    }
+
+    #[test]
     fn negative_monitor_coordinates_are_preserved() {
         let d = geometry::Displays::new(vec![
             geometry::Monitor {
@@ -4376,12 +4476,41 @@ mod integration {
 
     #[test]
     fn working_accelerators_colour_the_dot_orange_unless_sakura() {
+        assert_eq!(dot_of(&view::AcceleratorState::Off), island::DotColor::Grey);
         assert_eq!(
-            dot_of(&view::AcceleratorState::Off),
-            island::DotColor::Green
+            dot_of(&view::AcceleratorState::Unknown),
+            island::DotColor::Grey
+        );
+        assert_eq!(
+            dot_of(&view::AcceleratorState::Stale(23)),
+            island::DotColor::Grey
+        );
+        assert_eq!(
+            dot_of(&view::AcceleratorState::Paused),
+            island::DotColor::Grey
         );
         assert_eq!(
             dot_of(&view::AcceleratorState::ProxyBlocked),
+            island::DotColor::Red
+        );
+        assert_eq!(
+            dot_of(&view::AcceleratorState::HostsResidue),
+            island::DotColor::Red
+        );
+        assert_eq!(
+            dot_of(&view::AcceleratorState::AcceleratingUnverified),
+            island::DotColor::Yellow
+        );
+        assert_eq!(
+            dot_of(&view::AcceleratorState::NotAccelerating("Watt".to_string())),
+            island::DotColor::Yellow
+        );
+        assert_eq!(
+            dot_of(&view::AcceleratorState::ProxyConfiguredNoEndpoint),
+            island::DotColor::Yellow
+        );
+        assert_eq!(
+            dot_of(&view::AcceleratorState::ProxyOk(23)),
             island::DotColor::Green
         );
         assert_eq!(
@@ -4480,6 +4609,15 @@ mod integration {
         labels.sort_unstable();
         labels.dedup();
         assert_eq!(labels.len(), kinds.len());
+    }
+
+    #[test]
+    fn fullscreen_hidden_is_posted_even_though_it_starts_no_window() {
+        assert!(should_post_mode(mode::UiMode::Hidden, false));
+        assert!(should_post_mode(mode::UiMode::Hidden, true));
+        assert!(should_post_mode(mode::UiMode::Expanded, true));
+        assert!(should_post_mode(mode::UiMode::Island, false));
+        assert!(!should_post_mode(mode::UiMode::Island, true));
     }
 
     #[test]

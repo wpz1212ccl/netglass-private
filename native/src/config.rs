@@ -224,20 +224,87 @@ pub fn path() -> PathBuf {
     dir().join("config.json")
 }
 
+fn read_config_text(file: &Path) -> Result<Option<String>, String> {
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("read failed: {e}")),
+    };
+    decode_config_bytes(&bytes).map(Some)
+}
+
+fn decode_config_bytes(bytes: &[u8]) -> Result<String, String> {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8(rest.to_vec())
+            .map_err(|e| format!("invalid utf-8 after BOM: {e}"));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return utf16_text(rest, true);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return utf16_text(rest, false);
+    }
+    String::from_utf8(bytes.to_vec()).map_err(|e| format!("invalid utf-8: {e}"))
+}
+
+fn utf16_text(bytes: &[u8], little_endian: bool) -> Result<String, String> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err("odd utf-16 byte count".to_string());
+    }
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            if little_endian {
+                u16::from_le_bytes(*pair)
+            } else {
+                u16::from_be_bytes(*pair)
+            }
+        })
+        .collect();
+    String::from_utf16(&units).map_err(|e| format!("invalid utf-16: {e}"))
+}
+
+fn backup_broken_config(file: &Path) {
+    if !file.is_file() {
+        return;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let mut target = PathBuf::from(format!("{}.bad-{stamp}", file.display()));
+    let mut attempt = 1u32;
+    while target.exists() {
+        target = PathBuf::from(format!("{}.bad-{stamp}-{attempt}", file.display()));
+        attempt += 1;
+    }
+    match std::fs::copy(file, &target) {
+        Ok(bytes) => obs::warn(&format!(
+            "config backup path={} bytes={bytes}",
+            target.display()
+        )),
+        Err(e) => obs::error(&format!(
+            "config backup path={} failed: {e}",
+            target.display()
+        )),
+    }
+}
+
 pub fn load() -> Config {
     load_at(&path())
 }
 
 pub fn load_at(path: &Path) -> Config {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
+    let text = match read_config_text(path) {
+        Ok(Some(text)) => text,
+        Ok(None) => return Config::default(),
         Err(e) => {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                obs::warn(&format!(
-                    "config read failed path={} error={e}",
-                    path.display()
-                ));
-            }
+            obs::warn(&format!(
+                "config read failed path={} error={e}",
+                path.display()
+            ));
             return Config::default();
         }
     };
@@ -335,21 +402,21 @@ fn parse_noted(text: &str) -> Result<(Config, Vec<String>), String> {
     Ok(decode(value))
 }
 
-pub fn load_or_migrate(displays: &[DisplayInfo]) -> (Config, bool) {
+pub fn load_or_migrate(displays: &[DisplayInfo]) -> (Config, bool, bool) {
     load_or_migrate_at(&path(), displays)
 }
 
-pub fn load_or_migrate_at(file: &Path, displays: &[DisplayInfo]) -> (Config, bool) {
-    let text = match std::fs::read_to_string(file) {
-        Ok(text) => text,
+pub fn load_or_migrate_at(file: &Path, displays: &[DisplayInfo]) -> (Config, bool, bool) {
+    let text = match read_config_text(file) {
+        Ok(Some(text)) => text,
+        Ok(None) => return (Config::default(), false, false),
         Err(e) => {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                obs::warn(&format!(
-                    "config read failed path={} error={e}",
-                    file.display()
-                ));
-            }
-            return (Config::default(), false);
+            obs::error(&format!(
+                "config read failed path={} error={e}",
+                file.display()
+            ));
+            backup_broken_config(file);
+            return (Config::default(), false, true);
         }
     };
     let value: Value = match serde_json::from_str(&text) {
@@ -359,9 +426,18 @@ pub fn load_or_migrate_at(file: &Path, displays: &[DisplayInfo]) -> (Config, boo
                 "config parse failed path={} error={e} keeping defaults",
                 file.display()
             ));
-            return (Config::default(), false);
+            backup_broken_config(file);
+            return (Config::default(), false, true);
         }
     };
+    if !value.is_object() {
+        obs::error(&format!(
+            "config parse failed path={} error=root is not an object keeping defaults",
+            file.display()
+        ));
+        backup_broken_config(file);
+        return (Config::default(), false, true);
+    }
     if let Some(cfg) = migrate(&value, displays) {
         if displays.is_empty() {
             obs::warn("config migration found no display info; assumed 96 dpi");
@@ -374,13 +450,13 @@ pub fn load_or_migrate_at(file: &Path, displays: &[DisplayInfo]) -> (Config, boo
             Ok(()) => obs::info("config migration written back"),
             Err(e) => obs::error(&format!("config migration write-back failed: {e}")),
         }
-        return (cfg, true);
+        return (cfg, true, false);
     }
     let (cfg, notes) = decode(value);
     for note in notes {
         obs::warn(&format!("config repair {note}"));
     }
-    (cfg, false)
+    (cfg, false, false)
 }
 
 fn is_legacy(value: &Value) -> bool {
@@ -710,6 +786,19 @@ mod tests {
         std::env::temp_dir().join(format!("netglass-config-{name}-{}", std::process::id()))
     }
 
+    fn backups_of(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("config.json.bad-"))
+            })
+            .collect()
+    }
+
     fn fixture_displays() -> Vec<DisplayInfo> {
         vec![
             DisplayInfo {
@@ -836,8 +925,9 @@ mod tests {
         )
         .unwrap();
 
-        let (cfg, migrated) = load_or_migrate_at(&file, &fixture_displays());
+        let (cfg, migrated, failed) = load_or_migrate_at(&file, &fixture_displays());
         assert!(migrated);
+        assert!(!failed);
         assert_eq!(cfg.position.monitor.as_deref(), Some("\\\\.\\DISPLAY1"));
         assert_eq!((cfg.position.x, cfg.position.y), (Some(100), Some(100)));
 
@@ -846,8 +936,74 @@ mod tests {
         assert_eq!(json["keepMe"], 42);
         assert!(json.get("x").is_none());
 
-        let (_, again) = load_or_migrate_at(&file, &fixture_displays());
+        let (_, again, failed) = load_or_migrate_at(&file, &fixture_displays());
         assert!(!again, "v2 file must not migrate a second time");
+        assert!(!failed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn broken_config_is_backed_up_and_flagged() {
+        let dir = temp("broken-backup");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.json");
+        let broken = "{\"version\": 2, \"anchor\":";
+        std::fs::write(&file, broken).unwrap();
+
+        let (cfg, migrated, failed) = load_or_migrate_at(&file, &fixture_displays());
+        assert!(failed, "解析失败必须让启动流程知道");
+        assert!(!migrated);
+        assert_eq!(cfg, Config::default());
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            broken,
+            "坏文件必须原样保留"
+        );
+
+        let backups = backups_of(&dir);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read_to_string(&backups[0]).unwrap(), broken);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_object_config_is_backed_up_and_flagged() {
+        let dir = temp("non-object");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.json");
+        std::fs::write(&file, "[1, 2, 3]").unwrap();
+
+        let (_, _, failed) = load_or_migrate_at(&file, &fixture_displays());
+        assert!(failed);
+        assert_eq!(backups_of(&dir).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bom_and_utf16_configs_load_without_defaults() {
+        let dir = temp("bom");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.json");
+        let json = r#"{"version": 2, "anchor": "top-right"}"#;
+
+        let mut utf8 = vec![0xEF, 0xBB, 0xBF];
+        utf8.extend_from_slice(json.as_bytes());
+        std::fs::write(&file, utf8).unwrap();
+        let (cfg, migrated, failed) = load_or_migrate_at(&file, &[]);
+        assert!(!failed && !migrated);
+        assert_eq!(cfg.anchor, Anchor::TopRight);
+        assert_eq!(load_at(&file).anchor, Anchor::TopRight);
+
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in json.encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&file, utf16).unwrap();
+        let (cfg, migrated, failed) = load_or_migrate_at(&file, &[]);
+        assert!(!failed && !migrated);
+        assert_eq!(cfg.anchor, Anchor::TopRight);
+        assert_eq!(load_at(&file).anchor, Anchor::TopRight);
+        assert!(backups_of(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

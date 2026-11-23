@@ -796,7 +796,7 @@ pub fn proxy_facts() -> ProxyFacts {
 }
 
 pub fn accelerator_processes() -> Option<Vec<String>> {
-    let procs = processes_cached()?;
+    let procs = cached_processes(Duration::from_secs(2))?;
     Some(running_labels(&procs))
 }
 

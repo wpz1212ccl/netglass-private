@@ -598,7 +598,7 @@ fn best_route(routes: &[RouteRow]) -> Option<RouteRow> {
 fn link_candidates(links: &[LinkRow], egress: Option<u64>) -> Vec<LinkCandidate> {
     links
         .iter()
-        .filter(|link| !link.virtual_only || Some(link.luid) == egress)
+        .filter(|link| link.up && (!link.virtual_only || Some(link.luid) == egress))
         .map(|link| LinkCandidate {
             luid: link.luid,
             alias: Some(link.alias.clone()),
@@ -818,6 +818,23 @@ mod tests {
         assert_eq!(with.len(), 2);
         assert_eq!(with[1].luid, 2);
         assert_eq!(with[1].kind, EgressKind::Tun);
+    }
+
+    #[test]
+    fn down_links_are_not_candidates() {
+        let links = [
+            link(1, EgressKind::Ethernet, false, false),
+            link(2, EgressKind::Wifi, false, true),
+            link(3, EgressKind::Tun, true, false),
+        ];
+        let candidates = link_candidates(&links, Some(3));
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].luid, 2);
+        assert!(link_candidates(&links[..1], None).is_empty());
+        assert!(
+            link_candidates(&[], None).is_empty(),
+            "没有 up 链路就是 AllDown 的输入"
+        );
     }
 
     #[test]

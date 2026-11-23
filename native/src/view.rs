@@ -32,6 +32,7 @@ pub enum AcceleratorState {
     Paused,
     Stale(u32),
     Off,
+    Unknown,
 }
 
 impl AcceleratorState {
@@ -47,6 +48,7 @@ impl AcceleratorState {
             Self::Paused => "暂停".to_string(),
             Self::Stale(ms) => format!("{ms} ms（过期）"),
             Self::Off => "未启用".to_string(),
+            Self::Unknown => "未知".to_string(),
         }
     }
 
@@ -58,7 +60,7 @@ impl AcceleratorState {
             | Self::ProxyConfiguredNoEndpoint => Tone::Amber,
             Self::Accelerating(_) => Tone::Orange,
             Self::ProxyOk(_) => Tone::Green,
-            Self::Paused | Self::Stale(_) | Self::Off => Tone::Grey,
+            Self::Paused | Self::Stale(_) | Self::Off | Self::Unknown => Tone::Grey,
         }
     }
 
@@ -266,7 +268,7 @@ pub struct ViewState {
 impl Default for ViewState {
     fn default() -> Self {
         Self {
-            accelerator: AcceleratorState::Off,
+            accelerator: AcceleratorState::Unknown,
             egress: EgressState::Starting,
             wifi: WifiState::Unknown,
             down: RateValue::empty(),
@@ -403,7 +405,7 @@ fn accelerator_state(out: &ViewState, facts: &SystemFacts) -> AcceleratorState {
             return AcceleratorState::ProxyOk(ms);
         }
     }
-    if running && facts.proxy.hosts_block == Some(false) && !has_listener {
+    if running && facts.proxy.hosts_block == Some(false) && no_listener {
         return AcceleratorState::NotAccelerating(name.unwrap_or_default());
     }
     if facts.proxy.system.enabled == Some(true) && no_listener {
@@ -412,10 +414,16 @@ fn accelerator_state(out: &ViewState, facts: &SystemFacts) -> AcceleratorState {
     if pause_reason(facts).is_some() {
         return AcceleratorState::Paused;
     }
-    if has_listener {
+    if has_listener && !out.probe_fresh {
         if let Some(ms) = out.last_proxy_ok_ms {
             return AcceleratorState::Stale(ms);
         }
+    }
+    if facts.proxy.hosts_block.is_none()
+        || listeners.is_none()
+        || facts.proxy.accelerators.is_none()
+    {
+        return AcceleratorState::Unknown;
     }
     AcceleratorState::Off
 }
@@ -468,11 +476,15 @@ fn accelerator_detail(out: &ViewState, facts: &SystemFacts) -> Option<String> {
         AcceleratorState::Off => out
             .probe_error
             .map(|error| format!("探测失败：{}", probe_error_text(error))),
+        AcceleratorState::Unknown => None,
     }
 }
 
 fn reduce_egress(previous: &ViewState, facts: &SystemFacts, now: Instant, out: &mut ViewState) {
-    let route_present = matches!(facts.egress.route, RouteFacts::Present(_));
+    let route_present = matches!(
+        &facts.egress.route,
+        RouteFacts::Present(adapter) if adapter.link_up != Some(false)
+    );
     let links_known_empty = matches!(&facts.egress.candidates, Some(links) if links.is_empty());
 
     let mut rates: Option<(f64, f64)> = None;
@@ -557,7 +569,7 @@ fn reduce_egress(previous: &ViewState, facts: &SystemFacts, now: Instant, out: &
 
     out.egress = if previous.samples == 0 {
         EgressState::Starting
-    } else if !route_present && links_known_empty {
+    } else if links_known_empty {
         EgressState::AllDown
     } else if !route_present {
         EgressState::NoRoute
@@ -863,6 +875,7 @@ mod tests {
             (AcceleratorState::Paused, "暂停", Tone::Grey),
             (AcceleratorState::Stale(23), "23 ms（过期）", Tone::Grey),
             (AcceleratorState::Off, "未启用", Tone::Grey),
+            (AcceleratorState::Unknown, "未知", Tone::Grey),
         ];
         for (state, text, tone) in cases {
             assert_eq!(state.text(), text);
@@ -883,6 +896,7 @@ mod tests {
             AcceleratorState::Paused,
             AcceleratorState::Stale(23),
             AcceleratorState::Off,
+            AcceleratorState::Unknown,
         ];
         for state in all {
             let tone = state.tone();
@@ -1073,15 +1087,51 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_failure_is_not_reported_as_stale() {
+        let t = t0();
+        let mut f = base_facts(t, 1, 0, 0);
+        f.proxy.listeners = Some(vec![listener(7897, ProxyProtocol::Http)]);
+        f.probe.proxy = Some(ProbeOutcome::ok(23, t));
+        let s = reduce(&ViewState::default(), &f, t);
+        assert_eq!(s.accelerator, AcceleratorState::ProxyOk(23));
+
+        let failed_at = t + Duration::from_secs(1);
+        f.now = failed_at;
+        f.probe.proxy = Some(ProbeOutcome::failed(ProbeError::Tcp, failed_at));
+        let s = reduce(&s, &f, failed_at);
+        assert!(s.probe_fresh);
+        assert_ne!(
+            s.accelerator,
+            AcceleratorState::Stale(23),
+            "最近一次结果刚失败，不能说上次成功已过期"
+        );
+        assert_eq!(s.accelerator, AcceleratorState::Off);
+        assert_eq!(s.accelerator.text(), "未启用");
+    }
+
+    #[test]
     fn accelerator_unknown_facts_are_never_green() {
         let now = t0();
         let f = SystemFacts::unknown(now);
         let s = reduce(&ViewState::default(), &f, now);
-        assert_eq!(s.accelerator, AcceleratorState::Off);
+        assert_eq!(s.accelerator, AcceleratorState::Unknown);
+        assert_eq!(s.accelerator.text(), "未知");
         assert_eq!(s.accelerator.tone(), Tone::Grey);
         assert!(!s.accelerator.is_working());
         assert_eq!(s.wifi, WifiState::Unknown);
         assert_ne!(s.wifi, WifiState::NotConnected);
+
+        let mut listener_unknown = base_facts(now, 1, 0, 0);
+        listener_unknown.proxy.listeners = None;
+        listener_unknown.proxy.system.enabled = Some(true);
+        let s = reduce(&ViewState::default(), &listener_unknown, now);
+        assert_eq!(s.accelerator, AcceleratorState::Unknown);
+
+        let mut hosts_unknown = base_facts(now, 1, 0, 0);
+        hosts_unknown.proxy.hosts_block = None;
+        hosts_unknown.proxy.accelerators = Some(vec!["Watt".to_string()]);
+        let s = reduce(&ViewState::default(), &hosts_unknown, now);
+        assert_eq!(s.accelerator, AcceleratorState::Unknown);
 
         let mut hosts_only = base_facts(now, 1, 0, 0);
         hosts_only.proxy.hosts_block = Some(true);
@@ -1206,6 +1256,31 @@ mod tests {
         assert_eq!(s3.down.bps, Some(1_000_000.0));
         assert_eq!(s3.history.down(), &[1_000_000.0, 1_000_000.0]);
         assert_eq!(s3.peak_down, peak);
+    }
+
+    #[test]
+    fn down_links_are_alldown_even_when_a_stale_route_remains() {
+        let t = t0();
+        let primed = prime(t);
+
+        let mut gone = base_facts(at(t, 1), 1, 4_000_000, 400_000);
+        gone.egress.candidates = Some(Vec::new());
+        let mut down = adapter(1, 4_000_000, 400_000);
+        down.link_up = Some(false);
+        gone.egress.route = RouteFacts::Present(down);
+        let s = reduce(&primed, &gone, at(t, 1));
+        assert_eq!(s.egress, EgressState::AllDown);
+        assert_eq!(s.egress.text(), "无网络");
+        assert_eq!(s.down.text, "—");
+
+        let mut other_link = base_facts(at(t, 1), 1, 4_000_000, 400_000);
+        other_link.egress.candidates = Some(vec![candidate(2)]);
+        let mut down = adapter(1, 4_000_000, 400_000);
+        down.link_up = Some(false);
+        other_link.egress.route = RouteFacts::Present(down);
+        let s = reduce(&primed, &other_link, at(t, 1));
+        assert_eq!(s.egress, EgressState::NoRoute);
+        assert_eq!(s.down.text, "—");
     }
 
     #[test]
