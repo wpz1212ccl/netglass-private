@@ -1422,6 +1422,30 @@ thread_local! {
     static WAKE_MSG: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+/// 弹出托盘菜单并执行选中项。
+///
+/// `TrackPopupMenu` 会开**嵌套消息循环**，嵌套里的 WM_TIMER/WM_MOUSEMOVE 会再次
+/// 借用 `APP`：所以先取菜单内容并释放借用，菜单关掉后才重新借用执行动作
+/// （否则 `RefCell already borrowed` panic，实测过）。
+fn show_tray_menu(pt: POINT) {
+    let items = APP.with(|a| a.borrow().as_ref().map(|app| app.menu_items()));
+    let Some(items) = items else {
+        return;
+    };
+    let action = TRAY.with(|t| {
+        t.borrow()
+            .as_ref()
+            .and_then(|tray| tray.show_menu(&items, pt))
+    });
+    if let Some(action) = action {
+        APP.with(|a| {
+            if let Some(app) = a.borrow_mut().as_mut() {
+                app.on_menu_action(action);
+            }
+        });
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // 单实例：第二实例通过 RegisterWindowMessageW 投递唤醒消息（P4-4）。
     if msg == WAKE_MSG.with(|m| m.get()) && msg != 0 {
@@ -1434,69 +1458,37 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
     match msg {
         tray::WM_TRAYICON => {
-            let mouse = tray::mouse_message(wp.0);
-            let pt = tray::point_from_lparam(lp.0);
-            // 左键抬起 = 显/隐（对照现版 Click(Up) → toggle_visible）。这条路径
+            // 事件在 lParam 低字（V4），不是 wParam 低字——那里是打包的屏幕坐标。
+            let event = tray::callback_event(lp.0);
+            // 左键激活 = 显/隐（对照现版 Click(Up) → toggle_visible）。这条路径
             // 不进嵌套消息循环，可以持借用。
-            if tray::is_left_up(mouse) {
+            if tray::is_select(event) {
                 APP.with(|a| {
                     if let Some(app) = a.borrow_mut().as_mut() {
                         app.toggle_visible();
                     }
                 });
-                return LRESULT(0);
-            }
-            if !tray::is_right_up(mouse) {
-                return LRESULT(0);
-            }
-            // 右键抬起 = 弹菜单。**先取菜单内容并释放 APP 借用**，再 TrackPopupMenu：
-            // 它会开嵌套消息循环，嵌套里的 WM_TIMER/WM_MOUSEMOVE 会再次借用 APP，
-            // 持借用调用必 panic（实测 `RefCell already borrowed`）。
-            let items = APP.with(|a| a.borrow().as_ref().map(|app| app.menu_items()));
-            let Some(items) = items else {
-                return LRESULT(0);
-            };
-            let action = TRAY.with(|t| {
-                t.borrow()
-                    .as_ref()
-                    .and_then(|tray| tray.show_menu(&items, pt))
-            });
-            if let Some(action) = action {
-                APP.with(|a| {
-                    if let Some(app) = a.borrow_mut().as_mut() {
-                        app.on_menu_action(action);
-                    }
-                });
+            } else if tray::is_context_menu(event) {
+                // 在光标处弹菜单（与系统托盘菜单一致；V4 的 wParam 坐标对
+                // WM_CONTEXTMENU 不保证有效）。
+                show_tray_menu(window::cursor_pos());
+            } else if !tray::is_pointer_noise(event) {
+                // 未知事件留痕：托盘"点了没反应"时，这条日志直接给出原始参数。
+                log_line(&format!(
+                    "tray: unhandled event 0x{event:04X} wp=0x{:X} lp=0x{:X}",
+                    wp.0, lp.0 as usize
+                ));
             }
             LRESULT(0)
         }
         WM_CONTEXTMENU => {
-            // NOTIFYICON_VERSION_4 的右键**不走** uCallbackMessage：Explorer 直接
-            // 向托盘回调窗口发本消息（wp=图标句柄、lp=打包屏幕坐标）。V0-V3 才是
-            // 回调里塞 WM_RBUTTONUP。没有这条臂，真实托盘右键永远落在
-            // DefWindowProcW → 菜单永不弹出（用户实测"右键无反应"）。
-            // 注意输入源区分：来自托盘的 wp 是图标 HICON；键盘 Shift+F10 的
-            // wp = -1（无图标句柄）→ 忽略，避免在窗口原点弹菜单。
-            if wp.0 as isize == -1 || wp.0 == 0 {
+            // V4 的鼠标右键走上面的 uCallbackMessage。本消息只在**键盘**唤出
+            // 托盘菜单（Shift+F10）或被卡片自己右键时才到：卡片右键的
+            // wParam = 本窗口句柄，必须排除；0/-1 是无坐标的键盘事件。
+            if wp.0 == 0 || wp.0 as isize == -1 || wp.0 == hwnd.0 as usize {
                 return LRESULT(0);
             }
-            let pt = tray::point_from_lparam(lp.0);
-            let items = APP.with(|a| a.borrow().as_ref().map(|app| app.menu_items()));
-            let Some(items) = items else {
-                return LRESULT(0);
-            };
-            let action = TRAY.with(|t| {
-                t.borrow()
-                    .as_ref()
-                    .and_then(|tray| tray.show_menu(&items, pt))
-            });
-            if let Some(action) = action {
-                APP.with(|a| {
-                    if let Some(app) = a.borrow_mut().as_mut() {
-                        app.on_menu_action(action);
-                    }
-                });
-            }
+            show_tray_menu(tray::point_from_lparam(lp.0));
             LRESULT(0)
         }
         WM_HOTKEY => {

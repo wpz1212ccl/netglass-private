@@ -413,24 +413,40 @@ pub fn dump_icon() {
     let _ = GUID::default();
 }
 
-/// 左键/右键的判定（V4 回调里 wparam 低字是鼠标消息）。
+/// 托盘回调事件：**`lParam` 低字**（高字是图标 id）。
 ///
-/// **NOTIFYICON_VERSION_4 语义（T8 修订，用户反馈"右键托盘无反应"）**：
-/// V4 下托盘回调不再发 `WM_LBUTTONUP`/`WM_RBUTTONUP`——
-/// 选择/激活发 `NIN_SELECT`，右键（上下文菜单）发 `WM_CONTEXTMENU`。
-/// 只认旧消息 = 右键永远不进弹菜单分支、左键显/隐失效。
-pub fn mouse_message(wp: usize) -> u32 {
-    (wp & 0xFFFF) as u32
+/// **NOTIFYICON_VERSION_4（2026-11-19 在本机 Win11 26300 实测抓到的原始参数）**：
+/// 右键 → `lp=0x00010204`(WM_RBUTTONDOWN) / `0x00010205`(WM_RBUTTONUP) /
+/// `0x0001007B`(WM_CONTEXTMENU)；左键 → `0x00010201` / `0x00010202` /
+/// `0x00010400`(NIN_SELECT)。同时 `wParam=0x054A07F9` = 打包的屏幕坐标
+/// （低字 x=2041、高字 y=1354），不是消息。
+///
+/// 之前把 `wParam` 低字当消息（2041）→ 左右键都落进"未知事件"分支被吞掉，
+/// 这正是"右键托盘没有菜单"的根因。
+pub fn callback_event(lp: isize) -> u32 {
+    (lp as u32) & 0xFFFF
 }
 
-pub fn is_left_up(msg: u32) -> bool {
-    // NIN_SELECT 在 Shell 模块（V4 选择/激活通知）。
-    const NIN_SELECT: u32 = 1024u32;
-    msg == WM_LBUTTONUP || msg == NIN_SELECT
+/// V4 的一次左键会先来 WM_LBUTTONDOWN/UP、再来 NIN_SELECT；动作只挂在
+/// NIN_SELECT（键盘回车是 NIN_KEYSELECT）上，否则显/隐会互相抵消。
+pub fn is_select(msg: u32) -> bool {
+    const NIN_SELECT: u32 = 0x0400;
+    const NIN_KEYSELECT: u32 = 0x0401;
+    msg == NIN_SELECT || msg == NIN_KEYSELECT
 }
 
-pub fn is_right_up(msg: u32) -> bool {
-    msg == WM_RBUTTONUP || msg == WM_CONTEXTMENU
+/// V4 的右键同理：WM_RBUTTONDOWN/UP 之后才来 WM_CONTEXTMENU，菜单只挂后者，
+/// 否则一次右键会弹两遍菜单。
+pub fn is_context_menu(msg: u32) -> bool {
+    msg == WM_CONTEXTMENU
+}
+
+/// 按下/抬起/移动这类"过路"通知：V4 照发，但不承载动作。
+pub fn is_pointer_noise(msg: u32) -> bool {
+    matches!(
+        msg,
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
+    )
 }
 
 /// V4 回调里 lparam 是**屏幕坐标**（低字 x、高字 y，按有符号 16 位打包）。
@@ -463,18 +479,34 @@ mod tests {
     }
 
     #[test]
-    fn v4_mouse_message_is_the_low_word() {
-        assert_eq!(mouse_message(WM_LBUTTONUP as usize), WM_LBUTTONUP);
-        assert!(is_left_up(WM_LBUTTONUP));
-        assert!(is_right_up(WM_RBUTTONUP));
-        assert!(!is_left_up(WM_RBUTTONDOWN));
-        // V4 托盘语义：选择 = NIN_SELECT，右键 = WM_CONTEXTMENU（旧消息在
-        // V4 下不会到达）。
-        const NIN_SELECT: u32 = 1024u32;
-        assert!(is_left_up(NIN_SELECT), "V4 left/keyboard select");
-        assert!(is_right_up(WM_CONTEXTMENU), "V4 right-click context menu");
-        assert!(!is_right_up(NIN_SELECT));
-        assert!(!is_left_up(WM_CONTEXTMENU));
+    fn v4_callback_event_lives_in_the_low_word_of_lparam() {
+        // 本机实测（Win11 26300）：右键三次通知、左键三次通知。
+        assert_eq!(callback_event(0x0001_0204), WM_RBUTTONDOWN);
+        assert_eq!(callback_event(0x0001_0205), WM_RBUTTONUP);
+        assert_eq!(callback_event(0x0001_007B), WM_CONTEXTMENU);
+        assert_eq!(callback_event(0x0001_0201), WM_LBUTTONDOWN);
+        assert_eq!(callback_event(0x0001_0202), WM_LBUTTONUP);
+        assert_eq!(callback_event(0x0001_0400), 0x0400); // NIN_SELECT
+
+        assert!(is_context_menu(callback_event(0x0001_007B)));
+        assert!(is_select(callback_event(0x0001_0400)));
+        assert!(is_select(callback_event(0x0001_0401)), "NIN_KEYSELECT");
+        assert!(is_pointer_noise(callback_event(0x0001_0205)));
+        // 动作只能挂在收尾事件上：按下/抬起既不是"激活"也不是"弹菜单"。
+        assert!(!is_select(callback_event(0x0001_0202)));
+        assert!(!is_context_menu(callback_event(0x0001_0205)));
+        assert!(!is_select(WM_CONTEXTMENU) && !is_context_menu(0x0400));
+    }
+
+    #[test]
+    fn packed_cursor_coordinates_are_not_mistaken_for_an_event() {
+        // 实测 wParam=0x054A07F9（x=2041、y=1354）。旧实现把它的低字当消息，
+        // 2041 不等于任何托盘事件 → 左右键都被吞掉，菜单永远不弹。
+        let wp = 0x054A_07F9usize;
+        let low = (wp & 0xFFFF) as u32;
+        assert_ne!(low, WM_CONTEXTMENU);
+        assert!(!is_select(low));
+        assert!(!is_context_menu(low));
     }
 
     #[test]
