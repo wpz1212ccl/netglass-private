@@ -3,17 +3,18 @@
 
 use std::ffi::c_void;
 
-use windows::core::{Result, PCWSTR};
+use windows::core::{Result, BOOL, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetPixel, ReleaseDC,
-    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HBRUSH,
-    HDC, HGDIOBJ,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayDevicesW,
+    EnumDisplayMonitors, GetDC, GetMonitorInfoW, GetPixel, MonitorFromWindow, ReleaseDC,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS, DISPLAY_DEVICEW,
+    HBITMAP, HBRUSH, HDC, HGDIOBJ, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
-    GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -34,13 +35,13 @@ pub fn dpi_scale_for(hwnd: HWND) -> f32 {
     unsafe { GetDpiForWindow(hwnd) as f32 / 96.0 }
 }
 
-/// 屏幕 DC 缓存：ULW 每帧都要一个屏幕 DC，反复 GetDC/ReleaseDC 在 15 fps
-/// 呼吸路径上是可见开销。进程退出时由系统回收，不需要手动释放。
-///
-/// **跨 DPI 屏移动时必须作废**（T3 复核留的联动验证项）：缓存的 DC 绑定在
-/// 取它时的那块显示器上，`WM_DPICHANGED` 之后继续用旧 DC 会让 ULW 落位偏移。
-/// 缓存与作废必须共用同一个 thread_local（T7 review 发现：曾各自内联一份，
-/// 导致 reset 清的是自己的空缓存，旧 DC 永不失效）。
+// 屏幕 DC 缓存：ULW 每帧都要一个屏幕 DC，反复 GetDC/ReleaseDC 在 15 fps
+// 呼吸路径上是可见开销。进程退出时由系统回收，不需要手动释放。
+//
+// **跨 DPI 屏移动时必须作废**（T3 复核留的联动验证项）：缓存的 DC 绑定在
+// 取它时的那块显示器上，`WM_DPICHANGED` 之后继续用旧 DC 会让 ULW 落位偏移。
+// 缓存与作废必须共用同一个 thread_local（T7 review 发现：曾各自内联一份，
+// 导致 reset 清的是自己的空缓存，旧 DC 永不失效）。
 thread_local! {
     static SCREEN_DC: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
 }
@@ -118,6 +119,7 @@ impl Surface {
         }
     }
 
+    #[allow(dead_code)]
     pub fn present(&self, x: i32, y: i32) -> Result<()> {
         self.present_rect(x, y, self.w, self.h)
     }
@@ -261,6 +263,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+#[allow(dead_code)]
 pub fn window_rect(hwnd: HWND) -> RECT {
     unsafe {
         let mut r = RECT::default();
@@ -277,6 +280,7 @@ pub fn cursor_pos() -> POINT {
     }
 }
 
+#[allow(dead_code)]
 pub fn set_pos(hwnd: HWND, x: i32, y: i32) {
     unsafe {
         let _ = SetWindowPos(
@@ -385,4 +389,127 @@ pub fn post_dpi(raw: isize, dpi: u32) {
             LPARAM(0),
         );
     }
+}
+
+const MONITORINFOF_PRIMARY: u32 = 1;
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MonitorInfo {
+    pub device: String,
+    pub bounds: RECT,
+    pub work: RECT,
+    pub dpi: u32,
+    pub primary: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct DisplayChange {
+    pub width: i32,
+    pub height: i32,
+    pub bpp: u32,
+    pub monitors: Vec<MonitorInfo>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DpiChange {
+    pub dpi: u32,
+    pub suggested: RECT,
+}
+
+#[allow(dead_code)]
+pub fn monitors() -> Vec<MonitorInfo> {
+    unsafe extern "system" fn collect(h: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        if let Some(out) = (data.0 as *mut Vec<MonitorInfo>).as_mut() {
+            out.push(monitor_info(h));
+        }
+        BOOL::from(true)
+    }
+    let mut out = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect),
+            LPARAM(&mut out as *mut _ as isize),
+        );
+    }
+    out
+}
+
+#[allow(dead_code)]
+pub fn monitor_of_window(hwnd: HWND) -> Option<MonitorInfo> {
+    let h = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if h.is_invalid() {
+        return None;
+    }
+    Some(unsafe { monitor_info(h) })
+}
+
+#[allow(dead_code)]
+pub fn work_area(hwnd: HWND) -> Option<RECT> {
+    monitor_of_window(hwnd).map(|m| m.work)
+}
+
+#[allow(dead_code)]
+pub fn on_display_change(wp: WPARAM, lp: LPARAM) -> DisplayChange {
+    let packed = lp.0 as u32;
+    DisplayChange {
+        width: (packed & 0xFFFF) as i32,
+        height: ((packed >> 16) & 0xFFFF) as i32,
+        bpp: wp.0 as u32,
+        monitors: monitors(),
+    }
+}
+
+#[allow(dead_code)]
+pub fn on_dpi_changed(wp: WPARAM, lp: LPARAM) -> DpiChange {
+    let suggested = if lp.0 == 0 {
+        RECT::default()
+    } else {
+        unsafe { *(lp.0 as *const RECT) }
+    };
+    DpiChange {
+        dpi: (wp.0 & 0xFFFF) as u32,
+        suggested,
+    }
+}
+
+unsafe fn monitor_info(h: HMONITOR) -> MonitorInfo {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    let _ = GetMonitorInfoW(h, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO);
+    let mut dpi = 96;
+    let mut dpi_y = 96;
+    if GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y).is_err() || dpi == 0 {
+        dpi = 96;
+    }
+    MonitorInfo {
+        device: device_id(&info.szDevice),
+        bounds: info.monitorInfo.rcMonitor,
+        work: info.monitorInfo.rcWork,
+        dpi,
+        primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+    }
+}
+
+unsafe fn device_id(sz: &[u16; 32]) -> String {
+    let mut dd = DISPLAY_DEVICEW {
+        cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+        ..Default::default()
+    };
+    if EnumDisplayDevicesW(PCWSTR(sz.as_ptr()), 0, &mut dd, 0).as_bool() {
+        let id = text(&dd.DeviceID);
+        if !id.is_empty() {
+            return id;
+        }
+    }
+    text(sz)
+}
+
+fn text(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end]).trim().to_string()
 }

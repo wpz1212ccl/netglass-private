@@ -76,6 +76,7 @@ pub struct ModeGate {
     /// D6：托盘手动隐藏。为 true 时任何前台变化（桌面稳定、全屏 App 路过、
     /// 退出全屏）都不得重显；只有托盘"显示"或手动展开才清零。
     manual_hidden: bool,
+    pin_expanded: bool,
 }
 
 impl ModeGate {
@@ -83,12 +84,18 @@ impl ModeGate {
         Self {
             desktop_since: None,
             manual_hidden: false,
+            pin_expanded: false,
         }
     }
 
     /// 托盘隐藏 / 恢复。T6 的托盘菜单接线；`--mode=hidden` 诊断也走这里。
     pub fn set_manual_hidden(&mut self, hidden: bool) {
         self.manual_hidden = hidden;
+    }
+
+    #[allow(dead_code)]
+    pub fn set_pin_expanded(&mut self, on: bool) {
+        self.pin_expanded = on;
     }
 
     pub fn decide(&mut self, now: Instant, s: FgSnapshot) -> UiMode {
@@ -109,6 +116,9 @@ impl ModeGate {
         }
         if s.manual_island {
             return UiMode::Island;
+        }
+        if self.pin_expanded {
+            return UiMode::Expanded;
         }
         let desktop_stable = self
             .desktop_since
@@ -131,6 +141,7 @@ pub enum IslandAnchor {
     Right,
 }
 
+#[allow(dead_code)]
 pub fn anchor_code(anchor: IslandAnchor) -> u8 {
     match anchor {
         IslandAnchor::Center => 0,
@@ -184,6 +195,7 @@ impl Layout {
 
     /// 默认挂载位置（顶部居中、基础尺寸）。只用来判断"这个位置有没有被压住"，
     /// 不受悬浮放大和当前躲让位置影响。
+    #[allow(dead_code)]
     pub fn island_center(&self) -> anim::Rect {
         let w = (ISLAND_W * self.scale as f64).round() as i32;
         let h = (ISLAND_H * self.scale as f64).round() as i32;
@@ -234,6 +246,7 @@ pub fn default_home(monitor: anim::Rect, scale: f32) -> (i32, i32) {
 /// 前台窗口矩形与"顶部居中"相交时选一个角落：
 /// 哪侧没被窗口覆盖就躲哪侧；两侧都塞不下时躲空间大的那边，
 /// 完全贴满（最大化）则躲左上——右上永远是窗口的最小化/关闭按钮。
+#[allow(dead_code)]
 pub fn pick_anchor(
     window: Option<anim::Rect>,
     island: anim::Rect,
@@ -765,6 +778,79 @@ mod tests {
             FgSnapshot {
                 pinned_here: pinned_here(until, now, 42, 42, FgKind::App),
                 ..snap(FgKind::App)
+            },
+        );
+        assert_eq!(m, UiMode::Island);
+    }
+
+    #[test]
+    fn pin_expanded_survives_app_switching() {
+        let t0 = Instant::now();
+        let mut g = ModeGate::new();
+        g.set_pin_expanded(true);
+        for i in 0..12 {
+            let m = g.decide(t0 + TICK * i, snap(FgKind::App));
+            assert_eq!(m, UiMode::Expanded, "固定展开不因前台切换收回：{i}");
+        }
+        assert_eq!(
+            g.decide(t0 + TICK * 12, snap(FgKind::Desktop)),
+            UiMode::Expanded
+        );
+    }
+
+    #[test]
+    fn pin_expanded_off_returns_to_the_normal_state_machine() {
+        let t0 = Instant::now();
+        let mut g = ModeGate::new();
+        g.set_pin_expanded(true);
+        assert_eq!(g.decide(t0, snap(FgKind::App)), UiMode::Expanded);
+        g.set_pin_expanded(false);
+        assert_eq!(g.decide(t0 + TICK, snap(FgKind::App)), UiMode::Island);
+        assert_eq!(
+            g.decide(t0 + TICK * 2, snap(FgKind::Desktop)),
+            UiMode::Island
+        );
+        assert_eq!(
+            g.decide(t0 + TICK * 10, snap(FgKind::Desktop)),
+            UiMode::Expanded,
+            "关掉固定展开后桌面仍要重新 settle"
+        );
+    }
+
+    #[test]
+    fn pin_expanded_does_not_override_fullscreen_hide() {
+        let mut g = ModeGate::new();
+        g.set_pin_expanded(true);
+        let m = g.decide(
+            Instant::now(),
+            FgSnapshot {
+                fullscreen: true,
+                ..snap(FgKind::App)
+            },
+        );
+        assert_eq!(m, UiMode::Hidden);
+    }
+
+    #[test]
+    fn pin_expanded_does_not_override_tray_hide() {
+        let mut g = ModeGate::new();
+        g.set_pin_expanded(true);
+        g.set_manual_hidden(true);
+        assert_eq!(
+            g.decide(Instant::now(), snap(FgKind::Desktop)),
+            UiMode::Hidden
+        );
+    }
+
+    #[test]
+    fn pin_expanded_does_not_override_manual_collapse() {
+        let mut g = ModeGate::new();
+        g.set_pin_expanded(true);
+        let m = g.decide(
+            Instant::now(),
+            FgSnapshot {
+                manual_island: true,
+                ..snap(FgKind::Desktop)
             },
         );
         assert_eq!(m, UiMode::Island);
