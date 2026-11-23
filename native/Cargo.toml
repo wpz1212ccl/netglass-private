@@ -24,11 +24,14 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Dwm",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WiFi",
+    "Win32_Networking_NetworkListManager",
     "Win32_Networking_WinSock",
     # T6：CreateMutexW / RegCreateKeyExW 的安全属性参数需要这个 feature。
     "Win32_Security",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Power",
+    "Win32_System_SystemInformation",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
     "Win32_System_LibraryLoader",
@@ -40,6 +43,8 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 
 [profile.release]
 opt-level = 3

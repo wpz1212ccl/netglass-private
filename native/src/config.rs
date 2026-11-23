@@ -1,440 +1,1010 @@
-//! `%APPDATA%\com.netglass.app\config.json` 的读写（P4-3）。
-//!
-//! 与 WebView 版**逐字互通**：同一路径、同一字段名、同一 `serde_json`
-//! pretty 排版。D10 要求零新增 crate，所以这里手写一个只认这四个字段的
-//! 小解析器——未知字段照 JSON 规则跳过（WebView 版将来加字段不会读崩），
-//! 输出格式对齐 `serde_json::to_string_pretty`。
-
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use crate::anim;
+use serde_json::{Map, Value};
 
-/// 与 `src-tauri/src/main.rs:32-38` 的 `Config` 一一对应。
-/// 全部 `Option`：文件里缺失/null 都表示"没有用户决定"，由调用方取默认值。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Config {
-    pub x: Option<i32>,
-    pub y: Option<i32>,
-    pub locked: Option<bool>,
-    pub autostart: Option<bool>,
+use crate::obs;
+
+pub const VERSION: u32 = 2;
+pub const DEFAULT_TARGET: &str = "github.com";
+pub const DEFAULT_INTERVAL_SEC: u32 = 30;
+pub const DEFAULT_START_DELAY_SEC: u32 = 10;
+
+const DELAY_RANGE: std::ops::RangeInclusive<u32> = 0..=60;
+const INTERVAL_RANGE: std::ops::RangeInclusive<u32> = 5..=3600;
+const V2_MARKERS: [&str; 10] = [
+    "version",
+    "position",
+    "anchor",
+    "theme",
+    "probe",
+    "hideOnFullscreen",
+    "pinExpanded",
+    "startDelaySec",
+    "island",
+    "seenGestureHint",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Anchor {
+    TopCenter,
+    TopRight,
+    #[default]
+    BottomRight,
+    Left,
+    Right,
+    Custom,
 }
 
-/// `%APPDATA%\com.netglass.app\config.json`。
-pub fn path() -> PathBuf {
+impl Anchor {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Anchor::TopCenter => "top-center",
+            Anchor::TopRight => "top-right",
+            Anchor::BottomRight => "bottom-right",
+            Anchor::Left => "left",
+            Anchor::Right => "right",
+            Anchor::Custom => "custom",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "top-center" => Anchor::TopCenter,
+            "top-right" => Anchor::TopRight,
+            "bottom-right" => Anchor::BottomRight,
+            "left" => Anchor::Left,
+            "right" => Anchor::Right,
+            "custom" => Anchor::Custom,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Theme {
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
+impl Theme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Theme::Auto => "auto",
+            Theme::Light => "light",
+            Theme::Dark => "dark",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "auto" => Theme::Auto,
+            "light" => Theme::Light,
+            "dark" => Theme::Dark,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Unit {
+    #[default]
+    Dip,
+    Physical,
+}
+
+impl Unit {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Unit::Dip => "dip",
+            Unit::Physical => "physical",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "dip" => Unit::Dip,
+            "physical" => Unit::Physical,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Position {
+    pub monitor: Option<String>,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub unit: Unit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeConfig {
+    pub enabled: bool,
+    pub target: String,
+    pub interval_sec: u32,
+    pub allow_on_battery: bool,
+    pub allow_metered: bool,
+    pub direct: bool,
+}
+
+impl Default for ProbeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            target: DEFAULT_TARGET.to_string(),
+            interval_sec: DEFAULT_INTERVAL_SEC,
+            allow_on_battery: false,
+            allow_metered: false,
+            direct: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct IslandConfig {
+    pub anchor: Anchor,
+    pub monitor: Option<String>,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub position: Position,
+    pub anchor: Anchor,
+    pub theme: Theme,
+    pub probe: ProbeConfig,
+    pub hide_on_fullscreen: bool,
+    pub pin_expanded: bool,
+    pub snap: bool,
+    pub start_delay_sec: u32,
+    pub locked: Option<bool>,
+    pub autostart: Option<bool>,
+    pub island: IslandConfig,
+    pub seen_gesture_hint: bool,
+    raw: Value,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            position: Position::default(),
+            anchor: Anchor::BottomRight,
+            theme: Theme::Auto,
+            probe: ProbeConfig::default(),
+            hide_on_fullscreen: true,
+            pin_expanded: false,
+            snap: true,
+            start_delay_sec: DEFAULT_START_DELAY_SEC,
+            locked: None,
+            autostart: None,
+            island: IslandConfig::default(),
+            seen_gesture_hint: false,
+            raw: Value::Null,
+        }
+    }
+}
+
+impl PartialEq for Config {
+    fn eq(&self, other: &Self) -> bool {
+        self.position == other.position
+            && self.anchor == other.anchor
+            && self.theme == other.theme
+            && self.probe == other.probe
+            && self.hide_on_fullscreen == other.hide_on_fullscreen
+            && self.pin_expanded == other.pin_expanded
+            && self.snap == other.snap
+            && self.start_delay_sec == other.start_delay_sec
+            && self.locked == other.locked
+            && self.autostart == other.autostart
+            && self.island == other.island
+            && self.seen_gesture_hint == other.seen_gesture_hint
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayInfo {
+    pub device: String,
+    pub bounds: (i32, i32, i32, i32),
+    pub work: (i32, i32, i32, i32),
+    pub dpi: u32,
+    pub primary: bool,
+}
+
+pub fn dir() -> PathBuf {
     let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base)
-        .join("com.netglass.app")
-        .join("config.json")
+    PathBuf::from(base).join("com.netglass.app")
+}
+
+pub fn path() -> PathBuf {
+    dir().join("config.json")
 }
 
 pub fn load() -> Config {
     load_at(&path())
 }
 
-pub fn save(cfg: &Config) {
-    save_at(&path(), cfg)
-}
-
 pub fn load_at(path: &Path) -> Config {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| parse(&s))
-        .unwrap_or_default()
-}
-
-pub fn save_at(path: &Path, cfg: &Config) {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(path, to_pretty(cfg));
-}
-
-/// 与 `serde_json::to_string_pretty` 同排版（两空格缩进、`": "`、无尾换行）。
-pub fn to_pretty(c: &Config) -> String {
-    fn opt_i(v: Option<i32>) -> String {
-        v.map(|n| n.to_string())
-            .unwrap_or_else(|| "null".to_string())
-    }
-    fn opt_b(v: Option<bool>) -> String {
-        v.map(|b| b.to_string())
-            .unwrap_or_else(|| "null".to_string())
-    }
-    format!(
-        "{{\n  \"x\": {},\n  \"y\": {},\n  \"locked\": {},\n  \"autostart\": {}\n}}",
-        opt_i(c.x),
-        opt_i(c.y),
-        opt_b(c.locked),
-        opt_b(c.autostart)
-    )
-}
-
-/// 只解析扁平对象里的四个已知字段；未知键按 JSON 语法跳过。
-pub fn parse(s: &str) -> Option<Config> {
-    let mut p = Parser {
-        b: s.as_bytes(),
-        i: 0,
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                obs::warn(&format!(
+                    "config read failed path={} error={e}",
+                    path.display()
+                ));
+            }
+            return Config::default();
+        }
     };
-    p.ws();
-    p.eat(b'{')?;
-    let mut cfg = Config::default();
-    p.ws();
-    if p.eat(b'}').is_some() {
-        return p.finish(&cfg);
-    }
-    loop {
-        p.ws();
-        let key = p.string()?;
-        p.ws();
-        p.eat(b':')?;
-        p.ws();
-        match key.as_str() {
-            "x" => cfg.x = p.opt_int()?,
-            "y" => cfg.y = p.opt_int()?,
-            "locked" => cfg.locked = p.opt_bool()?,
-            "autostart" => cfg.autostart = p.opt_bool()?,
-            _ => p.skip_value()?,
-        }
-        p.ws();
-        if p.eat(b',').is_some() {
-            continue;
-        }
-        p.eat(b'}')?;
-        return p.finish(&cfg);
-    }
-}
-
-struct Parser<'a> {
-    b: &'a [u8],
-    i: usize,
-}
-
-impl<'a> Parser<'a> {
-    fn finish(&mut self, cfg: &Config) -> Option<Config> {
-        self.ws();
-        if self.i != self.b.len() {
-            return None;
-        }
-        Some(cfg.clone())
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.b.get(self.i).copied()
-    }
-
-    fn eat(&mut self, ch: u8) -> Option<()> {
-        if self.peek()? == ch {
-            self.i += 1;
-            Some(())
-        } else {
-            None
-        }
-    }
-
-    fn ws(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-            self.i += 1;
-        }
-    }
-
-    fn string(&mut self) -> Option<String> {
-        self.eat(b'"')?;
-        let mut out = String::new();
-        loop {
-            let c = self.peek()?;
-            self.i += 1;
-            match c {
-                b'"' => return Some(out),
-                b'\\' => {
-                    let e = self.peek()?;
-                    self.i += 1;
-                    match e {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'n' => out.push('\n'),
-                        b't' => out.push('\t'),
-                        b'r' => out.push('\r'),
-                        b'b' => out.push('\u{8}'),
-                        b'f' => out.push('\u{c}'),
-                        // \uXXXX：配置里不该出现，但别把整个文件判死。
-                        b'u' => {
-                            let hex = self.b.get(self.i..self.i + 4)?;
-                            let s = std::str::from_utf8(hex).ok()?;
-                            let v = u16::from_str_radix(s, 16).ok()?;
-                            out.push(char::from_u32(v as u32)?);
-                            self.i += 4;
-                        }
-                        _ => return None,
-                    }
-                }
-                _ => {
-                    // 非 ASCII 键名按字节原样收，最后统一校验 UTF-8。
-                    let start = self.i - 1;
-                    let mut end = self.i;
-                    while let Some(n) = self.peek() {
-                        if n == b'"' || n == b'\\' {
-                            break;
-                        }
-                        self.i += 1;
-                        end = self.i;
-                    }
-                    out.push_str(std::str::from_utf8(&self.b[start..end]).ok()?);
-                }
+    match parse_noted(&text) {
+        Ok((cfg, notes)) => {
+            for note in notes {
+                obs::warn(&format!("config repair {note}"));
             }
+            cfg
         }
-    }
-
-    fn opt_int(&mut self) -> Option<Option<i32>> {
-        if self.peek()? == b'n' {
-            self.literal(b"null")?;
-            return Some(None);
-        }
-        let start = self.i;
-        if self.peek() == Some(b'-') {
-            self.i += 1;
-        }
-        while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
-            self.i += 1;
-        }
-        if self.i == start || (self.i == start + 1 && self.b[start] == b'-') {
-            return None;
-        }
-        let s = std::str::from_utf8(&self.b[start..self.i]).ok()?;
-        s.parse::<i32>().ok().map(Some)
-    }
-
-    fn opt_bool(&mut self) -> Option<Option<bool>> {
-        match self.peek()? {
-            b'n' => {
-                self.literal(b"null")?;
-                Some(None)
-            }
-            b't' => {
-                self.literal(b"true")?;
-                Some(Some(true))
-            }
-            b'f' => {
-                self.literal(b"false")?;
-                Some(Some(false))
-            }
-            _ => None,
-        }
-    }
-
-    fn literal(&mut self, lit: &[u8]) -> Option<()> {
-        if self.b.get(self.i..self.i + lit.len())? == lit {
-            self.i += lit.len();
-            Some(())
-        } else {
-            None
-        }
-    }
-
-    /// 未知字段：按 JSON 语法整段跳过（字符串/数字/字面量/嵌套对象数组）。
-    fn skip_value(&mut self) -> Option<()> {
-        match self.peek()? {
-            b'"' => self.string().map(|_| ()),
-            b'{' | b'[' => {
-                let mut depth = 0usize;
-                loop {
-                    let c = self.peek()?;
-                    if c == b'"' {
-                        self.string()?;
-                        continue;
-                    }
-                    self.i += 1;
-                    match c {
-                        b'{' | b'[' => depth += 1,
-                        b'}' | b']' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                return Some(());
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            b't' => self.literal(b"true"),
-            b'f' => self.literal(b"false"),
-            b'n' => self.literal(b"null"),
-            _ => {
-                let start = self.i;
-                while matches!(self.peek(), Some(c) if c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.' | b'e' | b'E'))
-                {
-                    self.i += 1;
-                }
-                if self.i == start {
-                    None
-                } else {
-                    Some(())
-                }
-            }
+        Err(e) => {
+            obs::error(&format!(
+                "config parse failed path={} error={e} keeping defaults",
+                path.display()
+            ));
+            Config::default()
         }
     }
 }
 
-/// 可信的桌面锚点：两个坐标都在、不是旧版读到的 (0,0)、且卡片与屏幕有交集。
-/// 对照 `src-tauri/src/main.rs::resolve_home` + `is_on_screen`。
-pub fn usable_home(
-    cfg: &Config,
-    screen: anim::Rect,
-    card_w: i32,
-    card_h: i32,
-) -> Option<(i32, i32)> {
-    let (x, y) = (cfg.x?, cfg.y?);
-    if x == 0 && y == 0 {
+pub fn save(cfg: &Config) {
+    let _ = save_at(&path(), cfg);
+}
+
+pub fn save_at(path: &Path, cfg: &Config) -> Result<(), String> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if let Err(e) = std::fs::create_dir_all(parent) {
+        let msg = format!(
+            "config save create_dir {} failed: {e}; keeping previous file",
+            parent.display()
+        );
+        obs::error(&msg);
+        return Err(msg);
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let text = cfg.to_pretty();
+    let write = || -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    };
+    if let Err(e) = write() {
+        let msg = format!(
+            "config save write {} failed: {e}; keeping previous file",
+            tmp.display()
+        );
+        let _ = std::fs::remove_file(&tmp);
+        obs::error(&msg);
+        return Err(msg);
+    }
+    match replace(&tmp, path) {
+        Ok(()) => {
+            obs::info(&format!(
+                "config saved path={} bytes={}",
+                path.display(),
+                text.len()
+            ));
+            Ok(())
+        }
+        Err(e) => {
+            let msg = format!(
+                "config save replace {} failed: {e}; keeping previous file",
+                path.display()
+            );
+            let _ = std::fs::remove_file(&tmp);
+            obs::error(&msg);
+            Err(msg)
+        }
+    }
+}
+
+fn replace(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    let mut last = None;
+    for attempt in 0..5 {
+        match std::fs::rename(tmp, target) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("replace failed")))
+}
+
+fn parse_noted(text: &str) -> Result<(Config, Vec<String>), String> {
+    let value: Value = serde_json::from_str(text).map_err(|e| format!("invalid json: {e}"))?;
+    if !value.is_object() {
+        return Err("root is not an object".to_string());
+    }
+    Ok(decode(value))
+}
+
+pub fn load_or_migrate(displays: &[DisplayInfo]) -> (Config, bool) {
+    load_or_migrate_at(&path(), displays)
+}
+
+pub fn load_or_migrate_at(file: &Path, displays: &[DisplayInfo]) -> (Config, bool) {
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                obs::warn(&format!(
+                    "config read failed path={} error={e}",
+                    file.display()
+                ));
+            }
+            return (Config::default(), false);
+        }
+    };
+    let value: Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(e) => {
+            obs::error(&format!(
+                "config parse failed path={} error={e} keeping defaults",
+                file.display()
+            ));
+            return (Config::default(), false);
+        }
+    };
+    if let Some(cfg) = migrate(&value, displays) {
+        if displays.is_empty() {
+            obs::warn("config migration found no display info; assumed 96 dpi");
+        }
+        obs::info(&format!(
+            "config migrated v1->v2 monitor={:?} dip=({:?},{:?})",
+            cfg.position.monitor, cfg.position.x, cfg.position.y
+        ));
+        match save_at(file, &cfg) {
+            Ok(()) => obs::info("config migration written back"),
+            Err(e) => obs::error(&format!("config migration write-back failed: {e}")),
+        }
+        return (cfg, true);
+    }
+    let (cfg, notes) = decode(value);
+    for note in notes {
+        obs::warn(&format!("config repair {note}"));
+    }
+    (cfg, false)
+}
+
+fn is_legacy(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if obj.keys().any(|key| V2_MARKERS.contains(&key.as_str())) {
+        return false;
+    }
+    ["x", "y", "locked", "autostart"]
+        .iter()
+        .any(|key| obj.contains_key(*key))
+}
+
+fn migrate(value: &Value, displays: &[DisplayInfo]) -> Option<Config> {
+    if !is_legacy(value) {
         return None;
     }
-    let on_screen = x + card_w > screen.x
-        && x < screen.x + screen.w
-        && y + card_h > screen.y
-        && y < screen.y + screen.h;
-    if on_screen {
-        Some((x, y))
-    } else {
-        None
+    let obj = value.as_object()?;
+    let mut cfg = Config::from_value(value.clone());
+    if let (Some(x), Some(y)) = (
+        obj.get("x").and_then(Value::as_i64),
+        obj.get("y").and_then(Value::as_i64),
+    ) {
+        if let (Ok(x), Ok(y)) = (i32::try_from(x), i32::try_from(y)) {
+            cfg.position = position_from_physical(x, y, displays);
+        }
     }
+    Some(cfg)
+}
+
+fn position_from_physical(x: i32, y: i32, displays: &[DisplayInfo]) -> Position {
+    let chosen = displays
+        .iter()
+        .find(|d| contains(d.bounds, x, y))
+        .or_else(|| displays.iter().find(|d| d.primary))
+        .or_else(|| displays.first());
+    match chosen {
+        Some(display) => {
+            let dpi = if display.dpi == 0 { 96 } else { display.dpi };
+            Position {
+                monitor: Some(display.device.clone()),
+                x: Some(dip(x, display.work.0, dpi)),
+                y: Some(dip(y, display.work.1, dpi)),
+                unit: Unit::Dip,
+            }
+        }
+        None => Position {
+            monitor: None,
+            x: Some(x),
+            y: Some(y),
+            unit: Unit::Dip,
+        },
+    }
+}
+
+fn contains(rect: (i32, i32, i32, i32), x: i32, y: i32) -> bool {
+    let (rx, ry, w, h) = rect;
+    w > 0 && h > 0 && x >= rx && x < rx + w && y >= ry && y < ry + h
+}
+
+fn dip(value: i32, origin: i32, dpi: u32) -> i32 {
+    (((value - origin) as f64) * 96.0 / f64::from(dpi)).round() as i32
+}
+
+fn decode(value: Value) -> (Config, Vec<String>) {
+    let mut notes = Vec::new();
+    let raw = if value.is_object() {
+        value.clone()
+    } else {
+        Value::Null
+    };
+    let empty = Map::new();
+    let obj = value.as_object().unwrap_or(&empty);
+    if !value.is_object() {
+        notes.push(format!("root: expected object, got {}", kind(&value)));
+    }
+    let mut cfg = Config::default();
+
+    match obj.get("position") {
+        Some(Value::Object(pos)) => {
+            cfg.position = Position {
+                monitor: opt_string(pos, "monitor", &mut notes),
+                x: opt_i32(pos, "x", &mut notes),
+                y: opt_i32(pos, "y", &mut notes),
+                unit: coded(pos, "unit", Unit::Dip, &mut notes, Unit::parse),
+            };
+        }
+        None | Some(Value::Null) => {}
+        Some(other) => notes.push(format!("position: expected object, got {}", kind(other))),
+    }
+    cfg.anchor = coded(
+        obj,
+        "anchor",
+        Anchor::BottomRight,
+        &mut notes,
+        Anchor::parse,
+    );
+    cfg.theme = coded(obj, "theme", Theme::Auto, &mut notes, Theme::parse);
+    if let Some(Value::Object(probe)) = obj.get("probe") {
+        let defaults = ProbeConfig::default();
+        cfg.probe = ProbeConfig {
+            enabled: bool_or(probe, "enabled", defaults.enabled, &mut notes),
+            target: string_or(probe, "target", &defaults.target, &mut notes),
+            interval_sec: opt_i32(probe, "intervalSec", &mut notes)
+                .map(clamp_interval)
+                .unwrap_or(defaults.interval_sec),
+            allow_on_battery: bool_or(
+                probe,
+                "allowOnBattery",
+                defaults.allow_on_battery,
+                &mut notes,
+            ),
+            allow_metered: bool_or(probe, "allowMetered", defaults.allow_metered, &mut notes),
+            direct: bool_or(probe, "direct", defaults.direct, &mut notes),
+        };
+    } else if let Some(other) = obj.get("probe") {
+        if !other.is_null() {
+            notes.push(format!("probe: expected object, got {}", kind(other)));
+        }
+    }
+    cfg.hide_on_fullscreen = bool_or(obj, "hideOnFullscreen", true, &mut notes);
+    cfg.pin_expanded = bool_or(obj, "pinExpanded", false, &mut notes);
+    cfg.snap = bool_or(obj, "snap", true, &mut notes);
+    cfg.start_delay_sec = opt_i32(obj, "startDelaySec", &mut notes)
+        .map(clamp_delay)
+        .unwrap_or(DEFAULT_START_DELAY_SEC);
+    cfg.locked = opt_bool(obj, "locked", &mut notes);
+    cfg.autostart = opt_bool(obj, "autostart", &mut notes);
+    if let Some(Value::Object(island)) = obj.get("island") {
+        cfg.island = IslandConfig {
+            anchor: coded(
+                island,
+                "anchor",
+                Anchor::BottomRight,
+                &mut notes,
+                Anchor::parse,
+            ),
+            monitor: opt_string(island, "monitor", &mut notes),
+            x: opt_i32(island, "x", &mut notes),
+            y: opt_i32(island, "y", &mut notes),
+        };
+    } else if let Some(other) = obj.get("island") {
+        if !other.is_null() {
+            notes.push(format!("island: expected object, got {}", kind(other)));
+        }
+    }
+    cfg.seen_gesture_hint = bool_or(obj, "seenGestureHint", false, &mut notes);
+    cfg.raw = raw;
+    (cfg, notes)
+}
+
+pub fn to_pretty(cfg: &Config) -> String {
+    cfg.to_pretty()
+}
+
+impl Config {
+    pub fn from_value(value: Value) -> Config {
+        decode(value).0
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut root = match &self.raw {
+            Value::Object(map) => map.clone(),
+            _ => Map::new(),
+        };
+        root.remove("x");
+        root.remove("y");
+        let mut position = take_object(&mut root, "position");
+        position.insert("monitor".into(), opt_value(self.position.monitor.clone()));
+        position.insert("x".into(), opt_value(self.position.x));
+        position.insert("y".into(), opt_value(self.position.y));
+        position.insert("unit".into(), Value::from(self.position.unit.as_str()));
+        root.insert("position".into(), Value::Object(position));
+        root.insert("anchor".into(), Value::from(self.anchor.as_str()));
+        root.insert("theme".into(), Value::from(self.theme.as_str()));
+        let mut probe = take_object(&mut root, "probe");
+        probe.insert("enabled".into(), Value::from(self.probe.enabled));
+        probe.insert("target".into(), Value::from(self.probe.target.clone()));
+        probe.insert("intervalSec".into(), Value::from(self.probe.interval_sec));
+        probe.insert(
+            "allowOnBattery".into(),
+            Value::from(self.probe.allow_on_battery),
+        );
+        probe.insert("allowMetered".into(), Value::from(self.probe.allow_metered));
+        probe.insert("direct".into(), Value::from(self.probe.direct));
+        root.insert("probe".into(), Value::Object(probe));
+        root.insert(
+            "hideOnFullscreen".into(),
+            Value::from(self.hide_on_fullscreen),
+        );
+        root.insert("pinExpanded".into(), Value::from(self.pin_expanded));
+        root.insert("snap".into(), Value::from(self.snap));
+        root.insert("startDelaySec".into(), Value::from(self.start_delay_sec));
+        root.insert("locked".into(), opt_value(self.locked));
+        root.insert("autostart".into(), opt_value(self.autostart));
+        let mut island = take_object(&mut root, "island");
+        island.insert("anchor".into(), Value::from(self.island.anchor.as_str()));
+        island.insert("monitor".into(), opt_value(self.island.monitor.clone()));
+        island.insert("x".into(), opt_value(self.island.x));
+        island.insert("y".into(), opt_value(self.island.y));
+        root.insert("island".into(), Value::Object(island));
+        root.insert(
+            "seenGestureHint".into(),
+            Value::from(self.seen_gesture_hint),
+        );
+        root.insert("version".into(), Value::from(VERSION));
+        Value::Object(root)
+    }
+
+    pub fn to_pretty(&self) -> String {
+        serde_json::to_string_pretty(&self.to_json()).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+fn take_object(root: &mut Map<String, Value>, key: &str) -> Map<String, Value> {
+    match root.remove(key) {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    }
+}
+
+fn opt_value<T: Into<Value>>(value: Option<T>) -> Value {
+    value.map_or(Value::Null, Into::into)
+}
+
+fn kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn opt_i32(obj: &Map<String, Value>, key: &str, notes: &mut Vec<String>) -> Option<i32> {
+    match obj.get(key) {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_i64().and_then(|n| i32::try_from(n).ok()) {
+            Some(n) => Some(n),
+            None => {
+                notes.push(format!("{key}: expected a 32-bit integer, got {value}"));
+                None
+            }
+        },
+    }
+}
+
+fn opt_bool(obj: &Map<String, Value>, key: &str, notes: &mut Vec<String>) -> Option<bool> {
+    match obj.get(key) {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_bool() {
+            Some(b) => Some(b),
+            None => {
+                notes.push(format!("{key}: expected a boolean, got {value}"));
+                None
+            }
+        },
+    }
+}
+
+fn opt_string(obj: &Map<String, Value>, key: &str, notes: &mut Vec<String>) -> Option<String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_str() {
+            Some(s) => Some(s.to_string()),
+            None => {
+                notes.push(format!("{key}: expected a string, got {value}"));
+                None
+            }
+        },
+    }
+}
+
+fn bool_or(obj: &Map<String, Value>, key: &str, default: bool, notes: &mut Vec<String>) -> bool {
+    opt_bool(obj, key, notes).unwrap_or(default)
+}
+
+fn string_or(
+    obj: &Map<String, Value>,
+    key: &str,
+    default: &str,
+    notes: &mut Vec<String>,
+) -> String {
+    opt_string(obj, key, notes).unwrap_or_else(|| default.to_string())
+}
+
+fn coded<T: Copy>(
+    obj: &Map<String, Value>,
+    key: &str,
+    default: T,
+    notes: &mut Vec<String>,
+    parse: fn(&str) -> Option<T>,
+) -> T {
+    match obj.get(key) {
+        None | Some(Value::Null) => default,
+        Some(Value::String(s)) => parse(s).unwrap_or_else(|| {
+            notes.push(format!("{key}: unknown value {s:?}, using default"));
+            default
+        }),
+        Some(other) => {
+            notes.push(format!("{key}: expected a string, got {}", kind(other)));
+            default
+        }
+    }
+}
+
+fn clamp_delay(value: i32) -> u32 {
+    value.clamp(*DELAY_RANGE.start() as i32, *DELAY_RANGE.end() as i32) as u32
+}
+
+fn clamp_interval(value: i32) -> u32 {
+    value.clamp(*INTERVAL_RANGE.start() as i32, *INTERVAL_RANGE.end() as i32) as u32
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 用户机器上 WebView 版实际写出的文件内容（只读对照，独立于本实现）。
-    const WEBVIEW_FILE: &str =
-        "{\n  \"x\": 1041,\n  \"y\": 196,\n  \"locked\": false,\n  \"autostart\": null\n}";
+    fn parse(text: &str) -> Result<Config, String> {
+        parse_noted(text).map(|(cfg, _)| cfg)
+    }
 
-    fn screen() -> anim::Rect {
-        anim::Rect::new(0, 0, 2560, 1600)
+    fn temp(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("netglass-config-{name}-{}", std::process::id()))
+    }
+
+    fn fixture_displays() -> Vec<DisplayInfo> {
+        vec![
+            DisplayInfo {
+                device: "\\\\.\\DISPLAY1".to_string(),
+                bounds: (0, 0, 1920, 1080),
+                work: (0, 0, 1920, 1040),
+                dpi: 96,
+                primary: true,
+            },
+            DisplayInfo {
+                device: "\\\\.\\DISPLAY2".to_string(),
+                bounds: (1920, 0, 2560, 1440),
+                work: (2040, 0, 2440, 1400),
+                dpi: 144,
+                primary: false,
+            },
+        ]
     }
 
     #[test]
-    fn parses_the_webview_file_verbatim() {
-        let c = parse(WEBVIEW_FILE).expect("real config must parse");
-        assert_eq!(
-            c,
-            Config {
-                x: Some(1041),
-                y: Some(196),
-                locked: Some(false),
-                autostart: None
-            }
-        );
+    fn v2_roundtrip_keeps_every_field() {
+        let cfg = Config {
+            position: Position {
+                monitor: Some("\\\\.\\DISPLAY2".to_string()),
+                x: Some(-120),
+                y: Some(340),
+                unit: Unit::Dip,
+            },
+            anchor: Anchor::Left,
+            theme: Theme::Dark,
+            probe: ProbeConfig {
+                enabled: false,
+                target: "example.com".to_string(),
+                interval_sec: 45,
+                allow_on_battery: true,
+                allow_metered: true,
+                direct: true,
+            },
+            hide_on_fullscreen: false,
+            pin_expanded: true,
+            start_delay_sec: 0,
+            locked: Some(true),
+            autostart: Some(false),
+            island: IslandConfig {
+                anchor: Anchor::Custom,
+                monitor: Some("\\\\.\\DISPLAY2".to_string()),
+                x: Some(10),
+                y: Some(20),
+            },
+            seen_gesture_hint: true,
+            ..Config::default()
+        };
+
+        let text = cfg.to_pretty();
+        let back = parse(&text).expect("v2 document must roundtrip");
+        assert_eq!(back, cfg);
+
+        let json: Value = serde_json::from_str(&text).expect("pretty output must be json");
+        assert_eq!(json["version"], 2);
+        assert_eq!(json["position"]["unit"], "dip");
+        assert_eq!(json["probe"]["intervalSec"], 45);
+        assert_eq!(json["island"]["anchor"], "custom");
+        assert_eq!(json["seenGestureHint"], true);
     }
 
     #[test]
-    fn pretty_output_matches_serde_json_layout() {
-        let c = Config {
-            x: Some(1041),
-            y: Some(196),
+    fn snap_defaults_on_and_can_be_turned_off() {
+        assert!(Config::default().snap);
+        let cfg = parse(r#"{"version": 2, "snap": false}"#).expect("snap only");
+        assert!(!cfg.snap);
+        let json: Value = serde_json::from_str(&cfg.to_pretty()).expect("json");
+        assert_eq!(json["snap"], false);
+    }
+
+    #[test]
+    fn default_config_serializes_as_version_two() {
+        let json: Value =
+            serde_json::from_str(&Config::default().to_pretty()).expect("defaults must be json");
+        assert_eq!(json["version"], 2);
+        assert_eq!(json["anchor"], "bottom-right");
+        assert_eq!(json["theme"], "auto");
+        assert_eq!(json["probe"]["enabled"], true);
+        assert_eq!(json["probe"]["target"], DEFAULT_TARGET);
+        assert_eq!(json["probe"]["allowMetered"], false);
+        assert_eq!(json["probe"]["direct"], false);
+        assert_eq!(json["startDelaySec"], DEFAULT_START_DELAY_SEC);
+        assert_eq!(json["hideOnFullscreen"], true);
+        assert_eq!(json["pinExpanded"], false);
+        assert!(json.get("x").is_none());
+        assert!(json["locked"].is_null());
+        assert!(json["autostart"].is_null());
+    }
+
+    #[test]
+    fn v1_migrates_to_dip_on_owning_monitor() {
+        let v1: Value = serde_json::from_str(
+            r#"{"x": 2100, "y": 300, "locked": false, "autostart": null, "future": {"a": [1, 2]}}"#,
+        )
+        .unwrap();
+        let cfg = migrate(&v1, &fixture_displays()).expect("v1 must migrate");
+        assert_eq!(cfg.position.monitor.as_deref(), Some("\\\\.\\DISPLAY2"));
+        assert_eq!(cfg.position.x, Some(40));
+        assert_eq!(cfg.position.y, Some(200));
+        assert_eq!(cfg.position.unit, Unit::Dip);
+        assert_eq!(cfg.locked, Some(false));
+        assert_eq!(cfg.autostart, None);
+
+        let json: Value = serde_json::from_str(&cfg.to_pretty()).unwrap();
+        assert_eq!(json["version"], 2);
+        assert!(json.get("x").is_none());
+        assert!(json.get("y").is_none());
+        assert_eq!(json["position"]["monitor"], "\\\\.\\DISPLAY2");
+        assert_eq!(json["future"]["a"][1], 2);
+    }
+
+    #[test]
+    fn migration_is_written_back_exactly_once() {
+        let dir = temp("migrate-once");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.json");
+        std::fs::write(
+            &file,
+            r#"{"x": 100, "y": 100, "locked": false, "keepMe": 42}"#,
+        )
+        .unwrap();
+
+        let (cfg, migrated) = load_or_migrate_at(&file, &fixture_displays());
+        assert!(migrated);
+        assert_eq!(cfg.position.monitor.as_deref(), Some("\\\\.\\DISPLAY1"));
+        assert_eq!((cfg.position.x, cfg.position.y), (Some(100), Some(100)));
+
+        let json: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(json["version"], 2);
+        assert_eq!(json["keepMe"], 42);
+        assert!(json.get("x").is_none());
+
+        let (_, again) = load_or_migrate_at(&file, &fixture_displays());
+        assert!(!again, "v2 file must not migrate a second time");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_fields_survive_load_and_save() {
+        let dir = temp("unknown");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.json");
+        let original = r#"{
+  "version": 2,
+  "position": { "monitor": "\\\\.\\DISPLAY1", "x": 10, "y": 20, "unit": "dip", "futureMode": "keep-me" },
+  "anchor": "top-right",
+  "probe": { "enabled": true, "target": "github.com", "intervalSec": 30, "allowMetered": false, "direct": false, "jitterSec": 5 },
+  "futureTop": { "nested": [1, 2, 3] }
+}"#;
+        std::fs::write(&file, original).unwrap();
+
+        let cfg = load_at(&file);
+        assert_eq!(cfg.anchor, Anchor::TopRight);
+        save_at(&file, &cfg).unwrap();
+
+        let json: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(json["position"]["futureMode"], "keep-me");
+        assert_eq!(json["probe"]["jitterSec"], 5);
+        assert_eq!(json["futureTop"]["nested"][2], 3);
+        assert_eq!(json["position"]["x"], 10);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_atomic_write_keeps_previous_file() {
+        let dir = temp("atomic");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.json");
+        let first = Config {
+            locked: Some(true),
+            ..Config::default()
+        };
+        save_at(&file, &first).unwrap();
+        let before = std::fs::read_to_string(&file).unwrap();
+
+        let mut tmp_name = file.as_os_str().to_owned();
+        tmp_name.push(".tmp");
+        let tmp = PathBuf::from(tmp_name);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let second = Config {
             locked: Some(false),
-            autostart: None,
+            anchor: Anchor::Left,
+            ..Config::default()
         };
-        assert_eq!(to_pretty(&c), WEBVIEW_FILE);
+        let err = save_at(&file, &second).expect_err("blocked temp path must fail the save");
+        assert!(err.contains("keeping previous file"), "{err}");
+
+        let after = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(after, before);
+        assert_eq!(parse(&after).unwrap().locked, Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn roundtrip_keeps_every_field() {
-        for c in [
-            Config::default(),
-            Config {
-                x: Some(-12),
-                y: Some(7),
-                locked: Some(true),
-                autostart: Some(true),
-            },
-            Config {
-                x: None,
-                y: None,
-                locked: None,
-                autostart: Some(false),
-            },
-        ] {
-            assert_eq!(parse(&to_pretty(&c)), Some(c));
-        }
+    fn malformed_json_falls_back_to_defaults() {
+        let dir = temp("malformed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.json");
+        std::fs::write(&file, "{ not json").unwrap();
+        assert_eq!(load_at(&file), Config::default());
+        assert!(parse("{").is_err());
+        assert!(parse("[]").is_err());
+        assert!(parse("").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn tolerates_unknown_fields_and_any_order() {
-        let s = r#"{ "autostart": true, "future": {"nested": [1, 2, {"k": "v"}]}, "locked": null, "x": 5, "y": 6 }"#;
-        let c = parse(s).expect("unknown fields must be skipped");
+    fn wrong_types_do_not_discard_other_fields() {
+        let cfg = parse(
+            r#"{"version": 2, "anchor": 3, "locked": true, "startDelaySec": "soon", "probe": {"enabled": false, "target": 7}}"#,
+        )
+        .expect("type repairs must not reject the document");
+        assert_eq!(cfg.anchor, Anchor::BottomRight);
+        assert_eq!(cfg.locked, Some(true));
+        assert_eq!(cfg.start_delay_sec, DEFAULT_START_DELAY_SEC);
+        assert!(!cfg.probe.enabled);
+        assert_eq!(cfg.probe.target, DEFAULT_TARGET);
+    }
+
+    #[test]
+    fn delay_and_interval_are_clamped() {
         assert_eq!(
-            c,
-            Config {
-                x: Some(5),
-                y: Some(6),
-                locked: None,
-                autostart: Some(true)
-            }
+            parse(r#"{"startDelaySec": 300}"#).unwrap().start_delay_sec,
+            60
+        );
+        assert_eq!(
+            parse(r#"{"startDelaySec": -4}"#).unwrap().start_delay_sec,
+            0
+        );
+        assert_eq!(parse(r#"{"startDelaySec": 7}"#).unwrap().start_delay_sec, 7);
+        assert_eq!(
+            parse(r#"{"probe": {"intervalSec": 1}}"#)
+                .unwrap()
+                .probe
+                .interval_sec,
+            5
+        );
+        assert_eq!(
+            parse(r#"{"probe": {"intervalSec": 99999}}"#)
+                .unwrap()
+                .probe
+                .interval_sec,
+            3600
         );
     }
 
     #[test]
-    fn missing_fields_are_none() {
-        let c = parse("{}").expect("empty object is valid");
-        assert_eq!(c, Config::default());
+    fn v2_document_is_not_treated_as_legacy() {
+        let v2: Value = serde_json::from_str(
+            r#"{"version": 2, "position": {"monitor": "M", "x": 1, "y": 2, "unit": "dip"}}"#,
+        )
+        .unwrap();
+        assert!(!is_legacy(&v2));
+        assert!(migrate(&v2, &fixture_displays()).is_none());
+
+        let legacy: Value = serde_json::from_str(r#"{"locked": true}"#).unwrap();
+        assert!(is_legacy(&legacy));
+        let cfg = migrate(&legacy, &[]).expect("legacy flags still migrate");
+        assert_eq!(cfg.position, Position::default());
+        assert_eq!(cfg.locked, Some(true));
     }
 
     #[test]
-    fn rejects_malformed_input() {
-        for s in [
-            "",
-            "{",
-            "{\"x\": }",
-            "{\"x\": 1,}",
-            "not json",
-            "{\"x\": 1.5}",
-        ] {
-            assert!(parse(s).is_none(), "should reject {s:?}");
-        }
-    }
-
-    #[test]
-    fn accepts_trusted_home_only() {
-        let on = Config {
-            x: Some(1000),
-            y: Some(200),
-            ..Default::default()
-        };
-        assert_eq!(usable_home(&on, screen(), 480, 300), Some((1000, 200)));
-
-        // (0,0) 是旧版窗口未摆好时读到的坏值，直接丢弃。
-        let origin = Config {
-            x: Some(0),
-            y: Some(0),
-            ..Default::default()
-        };
-        assert_eq!(usable_home(&origin, screen(), 480, 300), None);
-
-        // 完全离屏（比如换过显示器）同样丢弃。
-        let off = Config {
-            x: Some(5000),
-            y: Some(200),
-            ..Default::default()
-        };
-        assert_eq!(usable_home(&off, screen(), 480, 300), None);
-
-        // 只有一个坐标也不可信。
-        let half = Config {
-            x: Some(100),
-            ..Default::default()
-        };
-        assert_eq!(usable_home(&half, screen(), 480, 300), None);
+    fn legacy_position_outside_all_monitors_uses_primary() {
+        let legacy: Value = serde_json::from_str(r#"{"x": 9000, "y": 9000}"#).unwrap();
+        let cfg = migrate(&legacy, &fixture_displays()).unwrap();
+        assert_eq!(cfg.position.monitor.as_deref(), Some("\\\\.\\DISPLAY1"));
+        assert_eq!((cfg.position.x, cfg.position.y), (Some(9000), Some(9000)));
     }
 
     #[test]
     fn save_then_load_roundtrips_through_disk() {
-        let dir = std::env::temp_dir().join("netglass-t6-config-test");
-        let path = dir.join("config.json");
-        let c = Config {
-            x: Some(64),
-            y: Some(128),
+        let dir = temp("disk");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.json");
+        let cfg = Config {
+            position: Position {
+                monitor: Some("\\\\.\\DISPLAY1".to_string()),
+                x: Some(64),
+                y: Some(128),
+                unit: Unit::Dip,
+            },
             locked: Some(true),
             autostart: Some(false),
+            ..Config::default()
         };
-        save_at(&path, &c);
-        assert_eq!(load_at(&path), c);
+        save_at(&file, &cfg).unwrap();
+        assert_eq!(load_at(&file), cfg);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.ends_with('}'));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
