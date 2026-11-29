@@ -871,7 +871,6 @@ fn parse_endpoint(address: &str, protocol: ProxyProtocol) -> Option<ProxyEndpoin
 pub enum ProbePause {
     Disabled,
     Battery,
-    Metered,
     NoPath,
 }
 
@@ -885,7 +884,6 @@ pub enum ProbeDecision {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProbeContext {
     pub power: PowerSource,
-    pub metered: Option<bool>,
     pub proxy_port: Option<u16>,
     pub accelerator_changing: bool,
 }
@@ -906,7 +904,6 @@ impl ProbeContext {
                 .is_some_and(|accelerators| !accelerators.is_empty());
         Self {
             power: facts.env.power,
-            metered: facts.env.metered,
             proxy_port,
             accelerator_changing,
         }
@@ -919,9 +916,6 @@ pub fn pause_reason(context: &ProbeContext, policy: &ProbePolicy) -> Option<Prob
     }
     if context.power == PowerSource::Battery && !policy.allow_on_battery {
         return Some(ProbePause::Battery);
-    }
-    if context.metered == Some(true) && !policy.allow_on_metered {
-        return Some(ProbePause::Metered);
     }
     if context.proxy_port.is_none() && !context.accelerator_changing {
         return Some(ProbePause::NoPath);
@@ -1007,7 +1001,6 @@ mod tests {
     fn context() -> ProbeContext {
         ProbeContext {
             power: PowerSource::Ac,
-            metered: None,
             proxy_port: Some(7890),
             accelerator_changing: false,
         }
@@ -1165,7 +1158,6 @@ mod tests {
             ProbeContext::from_facts(&facts),
             ProbeContext {
                 power: PowerSource::Unknown,
-                metered: None,
                 proxy_port: None,
                 accelerator_changing: false,
             }
@@ -1190,7 +1182,7 @@ mod tests {
     }
 
     #[test]
-    fn battery_metered_and_missing_path_pause_probing() {
+    fn battery_and_missing_path_pause_probing() {
         let policy = ProbePolicy::default();
         let mut ctx = context();
 
@@ -1198,10 +1190,6 @@ mod tests {
         assert_eq!(pause_reason(&ctx, &policy), Some(ProbePause::Battery));
 
         ctx.power = PowerSource::Ac;
-        ctx.metered = Some(true);
-        assert_eq!(pause_reason(&ctx, &policy), Some(ProbePause::Metered));
-
-        ctx.metered = None;
         ctx.proxy_port = None;
         assert_eq!(pause_reason(&ctx, &policy), Some(ProbePause::NoPath));
 
@@ -1214,15 +1202,13 @@ mod tests {
     }
 
     #[test]
-    fn allowing_battery_and_metered_removes_the_pause() {
+    fn allowing_battery_removes_the_pause() {
         let policy = ProbePolicy {
             allow_on_battery: true,
-            allow_on_metered: true,
             ..Default::default()
         };
         let context = ProbeContext {
             power: PowerSource::Battery,
-            metered: Some(true),
             proxy_port: Some(1080),
             accelerator_changing: false,
         };

@@ -371,9 +371,6 @@ fn pause_reason(facts: &SystemFacts) -> Option<&'static str> {
     if facts.env.power == PowerSource::Battery && !policy.allow_on_battery {
         return Some("电池供电，外网探测暂停");
     }
-    if facts.env.metered == Some(true) && !policy.allow_on_metered {
-        return Some("计量网络，外网探测暂停");
-    }
     None
 }
 

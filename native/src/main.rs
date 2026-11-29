@@ -1528,10 +1528,11 @@ impl App {
     }
 
     fn apply_theme(&self) {
-        self.ui.renderer.set_theme(island::IslandTheme::from_choice(
-            facts::SystemTheme::Unknown,
-            theme_choice(self.cfg.theme),
-        ));
+        self.ui
+            .renderer
+            .set_theme(island::IslandTheme::from_choice(theme_choice(
+                self.cfg.theme,
+            )));
     }
 
     /// 第二实例唤起：显示自己并按当前形态重新落位（不改变三态决策）。
@@ -3158,10 +3159,7 @@ fn facts_dump() {
     println!("connectivity={:?}", facts.connectivity);
     println!("wifi={:?}", facts.wifi);
     println!("proxy={:?}", facts.proxy);
-    println!(
-        "power={:?} metered={:?}",
-        facts.env.power, facts.env.metered
-    );
+    println!("power={:?}", facts.env.power);
     println!(
         "view egress={:?}({}) wifi={:?}({}) accelerator={:?}({}) dot={:?}",
         state.egress,

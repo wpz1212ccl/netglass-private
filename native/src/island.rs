@@ -3,7 +3,7 @@
 //! 这里只放不依赖 Win32/D2D 的决策，便于单测；绘制与定时器在 render.rs / main.rs。
 //! 数值标尺为 `.mdot` / `breatheTick` / `.pillbg`。
 
-use crate::facts::{SystemTheme, ThemeChoice};
+use crate::facts::ThemeChoice;
 use crate::mode::{BREATHE_PERIOD_MS, BREATHE_PHASES, CAPSULE_RADIUS};
 
 /// 呼吸灯三态色（对照 `.mdot` / `.mdot.acc` / `.mdot.acc.cat`）。
@@ -187,12 +187,10 @@ pub struct IslandPalette {
 }
 
 impl IslandTheme {
-    pub fn from_choice(system: SystemTheme, choice: ThemeChoice) -> Self {
-        match (choice, system) {
-            (ThemeChoice::Light, _) => Self::Light,
-            (ThemeChoice::Dark, _) => Self::Dark,
-            (ThemeChoice::Auto, SystemTheme::Dark) => Self::Dark,
-            (ThemeChoice::Auto, _) => Self::Light,
+    pub fn from_choice(choice: ThemeChoice) -> Self {
+        match choice {
+            ThemeChoice::Dark => Self::Dark,
+            ThemeChoice::Light | ThemeChoice::Auto => Self::Light,
         }
     }
 
@@ -463,26 +461,18 @@ mod tests {
     }
 
     #[test]
-    fn island_theme_prefers_explicit_choice_over_system() {
-        use crate::facts::{SystemTheme, ThemeChoice};
+    fn island_theme_maps_explicit_choice_and_defaults_auto_to_light() {
+        use crate::facts::ThemeChoice;
         assert_eq!(
-            IslandTheme::from_choice(SystemTheme::Dark, ThemeChoice::Light),
+            IslandTheme::from_choice(ThemeChoice::Light),
             IslandTheme::Light
         );
         assert_eq!(
-            IslandTheme::from_choice(SystemTheme::Light, ThemeChoice::Dark),
+            IslandTheme::from_choice(ThemeChoice::Dark),
             IslandTheme::Dark
         );
         assert_eq!(
-            IslandTheme::from_choice(SystemTheme::Dark, ThemeChoice::Auto),
-            IslandTheme::Dark
-        );
-        assert_eq!(
-            IslandTheme::from_choice(SystemTheme::Light, ThemeChoice::Auto),
-            IslandTheme::Light
-        );
-        assert_eq!(
-            IslandTheme::from_choice(SystemTheme::Unknown, ThemeChoice::Auto),
+            IslandTheme::from_choice(ThemeChoice::Auto),
             IslandTheme::Light
         );
     }

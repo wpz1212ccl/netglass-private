@@ -244,30 +244,6 @@ impl ProbeFacts {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct Rect {
-    pub x: i32,
-    pub y: i32,
-    pub w: i32,
-    pub h: i32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DisplayFacts {
-    pub device: String,
-    pub work: Rect,
-    pub dpi: u32,
-    pub primary: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum SystemTheme {
-    Light,
-    Dark,
-    #[default]
-    Unknown,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ThemeChoice {
     #[default]
     Auto,
@@ -340,20 +316,14 @@ impl Default for UserSettings {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnvironmentFacts {
-    pub displays: Option<Vec<DisplayFacts>>,
-    pub theme: SystemTheme,
     pub power: PowerSource,
-    pub metered: Option<bool>,
     pub settings: UserSettings,
 }
 
 impl EnvironmentFacts {
     pub fn unknown() -> Self {
         Self {
-            displays: None,
-            theme: SystemTheme::Unknown,
             power: PowerSource::Unknown,
-            metered: None,
             settings: UserSettings::default(),
         }
     }
@@ -439,10 +409,7 @@ mod tests {
         assert_eq!(f.wifi, WifiFacts::unknown());
         assert_eq!(f.proxy, ProxyFacts::unknown());
         assert_eq!(f.probe, ProbeFacts::default());
-        assert_eq!(f.env.displays, None);
-        assert_eq!(f.env.theme, SystemTheme::Unknown);
         assert_eq!(f.env.power, PowerSource::Unknown);
-        assert_eq!(f.env.metered, None);
         assert!(f.env.settings.probe.enabled);
         assert!(f.egress.route != RouteFacts::Absent);
         assert!(f.proxy.listeners.is_none());
