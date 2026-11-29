@@ -119,11 +119,6 @@ impl Surface {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn present(&self, x: i32, y: i32) -> Result<()> {
-        self.present_rect(x, y, self.w, self.h)
-    }
-
     /// ULW 的 pptDst + psize 可以逐帧改位置与尺寸，形变因此不需要 SetWindowPos，
     /// 也不会和窗口 resize 抢主线程（spec §2 D8）。
     ///

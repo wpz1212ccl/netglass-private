@@ -2,7 +2,6 @@ use windows::core::{Error, Result};
 use windows::Win32::Foundation::E_FAIL;
 
 use crate::card;
-use crate::fx;
 use crate::island;
 use crate::mode;
 use crate::render;
@@ -128,31 +127,17 @@ const CARD_RUNS: [TextRun; 11] = [
 ];
 
 fn frame() -> render::Frame {
-    render::Frame {
-        title: "宽带连接".to_string(),
-        state: "已连接".to_string(),
-        down_value: "2.9".to_string(),
-        down_unit: "MB/s".to_string(),
-        up_value: "148".to_string(),
-        up_unit: "KB/s".to_string(),
-        wifi: "已连接".to_string(),
-        wifi_ok: true,
-        proxy: "Watt 加速中".to_string(),
-        proxy_tone: card::Tone::Normal,
-        details: card::detail_rows(
-            Some(23.0),
-            3.0e6,
-            Some(1000.0),
-            151_552.0,
-            ("未启用", card::Tone::Warn),
-        ),
-        hist: Vec::new(),
-        hover: false,
-        hover_fx: fx::HoverFx::IDLE,
-        active: false,
-        dot: render::DotPaint::default(),
-        content_alpha: 0.0,
-    }
+    let mut frame = crate::demo_frame(Vec::new());
+    frame.title = "宽带连接".to_string();
+    frame.proxy = "Watt 加速中".to_string();
+    frame.details[4] = card::DetailRow {
+        label: "代理",
+        value: "未启用".to_string(),
+        tone: card::Tone::Warn,
+        span2: true,
+    };
+    frame.content_alpha = 0.0;
+    frame
 }
 
 fn over_backdrop(pixel: (u8, u8, u8, u8), bg: (u8, u8, u8)) -> (u8, u8, u8) {

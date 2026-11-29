@@ -96,9 +96,6 @@ const HOTKEY_ID: i32 = 1;
 
 /// 实际显示形态。apply_mode 维护；形态线程写、UI 线程读。
 static MODE: AtomicU8 = AtomicU8::new(0);
-/// 岛态挂载点与 hover 放大状态：形态线程（躲让）与 UI 线程（hover）共享，
-/// 否则两边各算一套 target，切换时胶囊会跳回居中/缩回原尺寸。
-static ANCHOR: AtomicU8 = AtomicU8::new(0);
 static HOT: AtomicU8 = AtomicU8::new(0);
 /// 手动展开的 8 秒 pin（对照 `expand_temporarily`）：形态线程读它决定是否保持展开。
 static PIN_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
@@ -635,7 +632,6 @@ impl App {
         self.sync_hover_timer();
         // 躲让（形态线程）与 hover（UI 线程）共享挂载点/放大状态。
         self.layout.hot = HOT.load(Ordering::Relaxed) != 0;
-        self.layout.anchor = mode::anchor_from_code(ANCHOR.load(Ordering::Relaxed));
         if m != mode::UiMode::Island {
             self.layout.hot = false;
             HOT.store(0, Ordering::Relaxed);
@@ -1946,7 +1942,6 @@ impl App {
             screen,
             home,
             hot: false,
-            anchor: self.layout.anchor,
             island_pos: self.layout.island_pos,
         };
         // 画布与字号都按 scale 生成，必须整块重建（Renderer 里的 DWrite
@@ -3076,7 +3071,6 @@ fn morph_frame(ms: f64, args: &[String]) -> Result<()> {
         screen,
         home,
         hot: false,
-        anchor: mode::IslandAnchor::Center,
         island_pos: window::parse_points(args, "--island-pos").first().copied(),
     };
     let island = layout.target(mode::UiMode::Island).unwrap();
@@ -3270,7 +3264,6 @@ fn run(args: &[String]) -> Result<()> {
         screen,
         home,
         hot: false,
-        anchor: mode::IslandAnchor::Center,
         island_pos,
     };
     let card = layout.card();
@@ -3657,7 +3650,6 @@ fn run(args: &[String]) -> Result<()> {
                     layout.scale = u.scale;
                     layout.screen = u.screen;
                     layout.home = u.home;
-                    layout.anchor = mode::IslandAnchor::Center;
                     displays = geometry_displays();
                     display_ticks = 0;
                     // 本拍算出的 target 立刻按新缩放对齐：否则这一拍还会用
@@ -3844,6 +3836,10 @@ fn fonts() -> Result<()> {
 
 /// 诊断/基准用的样例帧（内容固定，方便和 T1 基线数字对比）。
 fn demo_frame(hist: Vec<f64>) -> render::Frame {
+    let rate = |v: f64| {
+        let (number, unit) = card::format_rate(v);
+        format!("{number} {unit}")
+    };
     render::Frame {
         title: "以太网 2".to_string(),
         state: "已连接".to_string(),
@@ -3855,13 +3851,38 @@ fn demo_frame(hist: Vec<f64>) -> render::Frame {
         wifi_ok: true,
         proxy: "23 ms".to_string(),
         proxy_tone: card::Tone::Normal,
-        details: card::detail_rows(
-            Some(23.0),
-            2.9 * 1048576.0,
-            Some(1000.0),
-            148.0 * 1024.0,
-            ("23 ms", card::Tone::Normal),
-        ),
+        details: [
+            card::DetailRow {
+                label: "延迟",
+                value: "23 ms".to_string(),
+                tone: card::Tone::Normal,
+                span2: false,
+            },
+            card::DetailRow {
+                label: "峰值",
+                value: rate(2.9 * 1048576.0),
+                tone: card::Tone::Normal,
+                span2: false,
+            },
+            card::DetailRow {
+                label: "链路",
+                value: "1000 Mbps".to_string(),
+                tone: card::Tone::Normal,
+                span2: false,
+            },
+            card::DetailRow {
+                label: "上行峰值",
+                value: rate(148.0 * 1024.0),
+                tone: card::Tone::Normal,
+                span2: false,
+            },
+            card::DetailRow {
+                label: "代理",
+                value: "23 ms".to_string(),
+                tone: card::Tone::Normal,
+                span2: true,
+            },
+        ],
         hist,
         hover: false,
         hover_fx: fx::HoverFx::IDLE,
@@ -3869,6 +3890,45 @@ fn demo_frame(hist: Vec<f64>) -> render::Frame {
         dot: render::DotPaint::default(),
         content_alpha: 1.0,
     }
+}
+
+fn empty_details() -> [card::DetailRow; 5] {
+    let rate = |v: f64| {
+        let (number, unit) = card::format_rate(v);
+        format!("{number} {unit}")
+    };
+    [
+        card::DetailRow {
+            label: "延迟",
+            value: "—".to_string(),
+            tone: card::Tone::Normal,
+            span2: false,
+        },
+        card::DetailRow {
+            label: "峰值",
+            value: rate(0.0),
+            tone: card::Tone::Normal,
+            span2: false,
+        },
+        card::DetailRow {
+            label: "链路",
+            value: "—".to_string(),
+            tone: card::Tone::Normal,
+            span2: false,
+        },
+        card::DetailRow {
+            label: "上行峰值",
+            value: rate(0.0),
+            tone: card::Tone::Normal,
+            span2: false,
+        },
+        card::DetailRow {
+            label: "代理",
+            value: "未启用".to_string(),
+            tone: card::Tone::Warn,
+            span2: true,
+        },
+    ]
 }
 
 /// Times the paint path (no compositor) and reports process memory.
@@ -3937,7 +3997,7 @@ fn bench() -> Result<()> {
     island_frame.state.clear();
     island_frame.wifi.clear();
     island_frame.proxy.clear();
-    island_frame.details = card::detail_rows(None, 0.0, None, 0.0, ("未启用", card::Tone::Warn));
+    island_frame.details = empty_details();
     island_renderer.paint_island(&island_frame)?;
     island_renderer.bench_island_parts(&island_frame)?;
     let t0 = std::time::Instant::now();
@@ -3990,7 +4050,6 @@ fn bench() -> Result<()> {
         screen: screen_rect(),
         home: (0, 0),
         hot: false,
-        anchor: mode::IslandAnchor::Center,
         island_pos: None,
     };
     let island_r = from.target(mode::UiMode::Island).unwrap();
@@ -4142,7 +4201,7 @@ fn selftest() -> Result<()> {
     island_frame.state.clear();
     island_frame.wifi.clear();
     island_frame.proxy.clear();
-    island_frame.details = card::detail_rows(None, 0.0, None, 0.0, ("未启用", card::Tone::Warn));
+    island_frame.details = empty_details();
     island_renderer.paint_island(&island_frame)?;
     let radius = island::capsule_radius(iw as f32, ih as f32, scale);
     let mut cap_any = 0u32;

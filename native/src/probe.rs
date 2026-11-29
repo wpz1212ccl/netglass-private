@@ -40,57 +40,10 @@ const PROXY_PORTS: &[u16] = &[7897, 7890, 1080, 10809, 2080];
 
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
-pub struct ProbeResult {
-    pub ok: bool,
-    pub ms: Option<f64>,
-    pub target: String,
-    pub error: Option<String>,
-}
-
-#[allow(dead_code)]
-impl ProbeResult {
-    fn fail(target: &str, why: &str) -> Self {
-        Self {
-            ok: false,
-            ms: None,
-            target: target.to_string(),
-            error: Some(why.to_string()),
-        }
-    }
-    fn ok(target: &str, ms: f64) -> Self {
-        Self {
-            ok: true,
-            ms: Some((ms * 10.0).round() / 10.0),
-            target: target.to_string(),
-            error: None,
-        }
-    }
-}
-
-#[allow(dead_code)]
-#[derive(Clone, Debug)]
 pub struct ProxyState {
     pub port: Option<u16>,
-    /// 检测到在运行的加速器（进程存在）
     pub accelerators: Vec<String>,
-    /// 检测到正在加速的加速器
     pub accelerating: Vec<String>,
-}
-
-#[allow(dead_code)]
-#[derive(Clone, Debug)]
-pub struct ProbePayload {
-    pub direct: ProbeResult,
-    pub proxy: ProxyState,
-    pub via: Option<ProbeResult>,
-    pub battery: bool,
-}
-
-/// 电池供电时不发外网探测，避免把网卡从省电态拉起。
-/// 电源状态未知时按 AC 处理，不牺牲功能。
-#[allow(dead_code)]
-pub fn on_battery() -> bool {
-    power_source() == PowerSource::Battery
 }
 
 pub fn power_source() -> PowerSource {
@@ -132,21 +85,6 @@ fn resolve(host: &str, port: u16) -> Option<SocketAddr> {
         cache.push((key, addr, Instant::now()));
     }
     Some(addr)
-}
-
-/// 直连 TCP 握手时延
-#[allow(dead_code)]
-pub fn tcp_probe(host: &str, port: u16, timeout_ms: u64) -> ProbeResult {
-    let target = format!("{host}:{port}");
-    let addr = match resolve(host, port) {
-        Some(a) => a,
-        None => return ProbeResult::fail(&target, "dns"),
-    };
-    let start = Instant::now();
-    match TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms)) {
-        Ok(_) => ProbeResult::ok(&target, start.elapsed().as_secs_f64() * 1000.0),
-        Err(_) => ProbeResult::fail(&target, "tcp"),
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,29 +238,6 @@ pub fn candidate_listeners(rows: &[LocalListener], system_port: Option<u16>) -> 
     out
 }
 
-/// 经本地代理端口建立 CONNECT 隧道，耗时即这条代理路径的时延
-#[allow(dead_code)]
-pub fn http_connect_probe(
-    proxy_port: u16,
-    host: &str,
-    target_port: u16,
-    timeout_ms: u64,
-) -> ProbeResult {
-    let target = format!("{host}:{target_port}");
-    let outcome = probe_proxy(
-        proxy_port,
-        protocol_for_port(proxy_port),
-        host,
-        target_port,
-        Duration::from_millis(timeout_ms),
-    );
-    if let (true, Some(ms)) = (outcome.ok, outcome.latency_ms) {
-        return ProbeResult::ok(&target, ms as f64);
-    }
-    let reason = outcome.error.map(legacy_error).unwrap_or("tcp");
-    ProbeResult::fail(&target, reason)
-}
-
 pub fn probe_proxy(
     proxy_port: u16,
     protocol: ProxyProtocol,
@@ -368,18 +283,6 @@ pub fn probe_direct(host: &str, port: u16, timeout: Duration) -> ProbeOutcome {
             Instant::now(),
         ),
         Err(error) => ProbeOutcome::failed(io_error(&error), Instant::now()),
-    }
-}
-
-#[allow(dead_code)]
-fn legacy_error(error: ProbeError) -> &'static str {
-    match error {
-        ProbeError::Dns => "dns",
-        ProbeError::Tcp => "tcp",
-        ProbeError::Tls => "tls",
-        ProbeError::Http => "bad-response",
-        ProbeError::Timeout => "timeout",
-        ProbeError::ProxyRefused => "proxy-closed",
     }
 }
 
@@ -1077,35 +980,6 @@ impl ProbeEngine {
     #[allow(dead_code)]
     pub fn reset(&mut self) {
         self.next_at = None;
-    }
-}
-
-#[allow(dead_code)]
-pub fn run_probe() -> ProbePayload {
-    // 直连时延用一个国内可达目标，避免"被墙"把延迟变成红线；
-    // 代理路径则测真实用途（github），这才是有意义的对比。
-    let direct = tcp_probe("www.baidu.com", 443, 3000);
-    let proxy = proxy_state();
-    let via = proxy
-        .port
-        .map(|p| http_connect_probe(p, "github.com", 443, 5000));
-    ProbePayload {
-        direct,
-        proxy,
-        via,
-        battery: on_battery(),
-    }
-}
-
-/// 从未成功外网探测时的基础载荷（电池冷启动 / 启动初期）：
-/// 直连时延显示"暂停"，本地代理/加速器状态现算。
-#[allow(dead_code)]
-pub fn offline_payload() -> ProbePayload {
-    ProbePayload {
-        direct: ProbeResult::fail("www.baidu.com:443", "paused"),
-        proxy: proxy_state(),
-        via: None,
-        battery: on_battery(),
     }
 }
 

@@ -133,31 +133,6 @@ impl ModeGate {
     }
 }
 
-/// 灵动岛挂载点。默认顶部居中；前台窗口压住这个位置时躲到它没盖住的一侧。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum IslandAnchor {
-    Center,
-    Left,
-    Right,
-}
-
-#[allow(dead_code)]
-pub fn anchor_code(anchor: IslandAnchor) -> u8 {
-    match anchor {
-        IslandAnchor::Center => 0,
-        IslandAnchor::Left => 1,
-        IslandAnchor::Right => 2,
-    }
-}
-
-pub fn anchor_from_code(code: u8) -> IslandAnchor {
-    match code {
-        1 => IslandAnchor::Left,
-        2 => IslandAnchor::Right,
-        _ => IslandAnchor::Center,
-    }
-}
-
 // 逻辑像素（DIP）尺寸，全部按 scale 放大成物理像素后落窗。
 pub const CARD_W: f64 = 320.0;
 pub const CARD_H: f64 = 200.0;
@@ -169,8 +144,6 @@ pub const ISLAND_HOT_H: f64 = 42.0;
 /// 首次运行没有可用配置时，卡片中心落在屏幕的这个比例位置（上部居中）。
 pub const HOME_CX: f64 = 0.50;
 pub const HOME_CY: f64 = 0.215;
-/// 躲让时离屏幕左右边缘的间距。
-const EDGE: f64 = 8.0;
 
 /// 一处几何上下文：缩放、屏幕矩形、桌面锚点、胶囊悬浮态与挂载点。
 /// 所有方法都是纯函数，窗口/显示器查询由调用方在 main.rs 里做完再传进来。
@@ -180,7 +153,6 @@ pub struct Layout {
     pub screen: anim::Rect,
     pub home: (i32, i32),
     pub hot: bool,
-    pub anchor: IslandAnchor,
     /// 诊断用（`--island-pos X,Y`）：把胶囊钉在指定位置，方便截图/测量时
     /// 避开常驻 WebView 版；正常启动为 None，行为不变。
     pub island_pos: Option<(i32, i32)>,
@@ -210,17 +182,12 @@ impl Layout {
         };
         let w = (lw * self.scale as f64).round() as i32;
         let h = (lh * self.scale as f64).round() as i32;
-        let edge = (EDGE * self.scale as f64).round() as i32;
         if let Some((ox, oy)) = self.island_pos {
             // 悬浮放大以基础胶囊中心为轴：窗口横向变宽、顶边不动。
             let base_w = (ISLAND_W * self.scale as f64).round() as i32;
             return anim::Rect::new(ox - (w - base_w) / 2, oy, w, h);
         }
-        let x = match self.anchor {
-            IslandAnchor::Center => (self.screen.w - w) / 2,
-            IslandAnchor::Left => self.screen.x + edge,
-            IslandAnchor::Right => self.screen.x + self.screen.w - w - edge,
-        };
+        let x = (self.screen.w - w) / 2;
         anim::Rect::new(x, self.screen.y, w, h)
     }
 
@@ -241,42 +208,6 @@ pub fn default_home(monitor: anim::Rect, scale: f32) -> (i32, i32) {
         monitor.x + (monitor.w as f64 * HOME_CX).round() as i32 - w / 2,
         monitor.y + (monitor.h as f64 * HOME_CY).round() as i32 - h / 2,
     )
-}
-
-/// 前台窗口矩形与"顶部居中"相交时选一个角落：
-/// 哪侧没被窗口覆盖就躲哪侧；两侧都塞不下时躲空间大的那边，
-/// 完全贴满（最大化）则躲左上——右上永远是窗口的最小化/关闭按钮。
-#[allow(dead_code)]
-pub fn pick_anchor(
-    window: Option<anim::Rect>,
-    island: anim::Rect,
-    screen: anim::Rect,
-) -> IslandAnchor {
-    let Some(window) = window else {
-        return IslandAnchor::Center;
-    };
-    let right = window.x + window.w;
-    let bottom = window.y + window.h;
-    let overlaps = window.x < island.x + island.w
-        && right > island.x
-        && window.y < island.y + island.h
-        && bottom > island.y;
-    if !overlaps {
-        return IslandAnchor::Center;
-    }
-    let screen_right = screen.x + screen.w;
-    let free_left = window.x.clamp(screen.x, screen_right) - screen.x;
-    let free_right = screen_right - right.clamp(screen.x, screen_right);
-    let fits_left = free_left >= island.w;
-    let fits_right = free_right >= island.w;
-    match (fits_left, fits_right) {
-        (true, false) => IslandAnchor::Left,
-        (false, true) => IslandAnchor::Right,
-        (true, true) if free_right > free_left => IslandAnchor::Right,
-        (true, true) => IslandAnchor::Left,
-        (false, false) if free_right > free_left => IslandAnchor::Right,
-        (false, false) => IslandAnchor::Left,
-    }
 }
 
 /// 躲到屏幕角落：大位移纯平移。阻尼取高值，回弹再好看也不能冲出屏幕边缘。
@@ -533,64 +464,6 @@ mod tests {
     }
 
     #[test]
-    fn island_stays_centered_when_top_is_free() {
-        let screen = rect(0, 0, 2560, 1600);
-        let island = rect(1208, 0, 144, 51);
-        // 窗口没顶到屏幕顶部：岛下面就是壁纸，不需要躲
-        assert_eq!(
-            pick_anchor(Some(rect(100, 300, 1200, 900)), island, screen),
-            IslandAnchor::Center
-        );
-        assert_eq!(pick_anchor(None, island, screen), IslandAnchor::Center);
-    }
-
-    #[test]
-    fn maximized_window_dodges_left_by_default() {
-        // 两侧都没有空位时选左上：右上角是窗口的最小化/关闭按钮
-        let screen = rect(0, 0, 2560, 1600);
-        let island = rect(1208, 0, 144, 51);
-        assert_eq!(
-            pick_anchor(Some(rect(-8, -8, 2576, 1616)), island, screen),
-            IslandAnchor::Left
-        );
-    }
-
-    #[test]
-    fn window_on_left_dodges_right() {
-        let screen = rect(0, 0, 2560, 1600);
-        let island = rect(1208, 0, 144, 51);
-        assert_eq!(
-            pick_anchor(Some(rect(0, 0, 1700, 1200)), island, screen),
-            IslandAnchor::Right
-        );
-    }
-
-    #[test]
-    fn window_on_right_dodges_left() {
-        let screen = rect(0, 0, 2560, 1600);
-        let island = rect(1208, 0, 144, 51);
-        assert_eq!(
-            pick_anchor(Some(rect(860, 0, 1700, 1200)), island, screen),
-            IslandAnchor::Left
-        );
-    }
-
-    #[test]
-    fn narrow_free_strips_still_pick_the_larger_side() {
-        let screen = rect(0, 0, 2560, 1600);
-        let island = rect(1208, 0, 144, 51);
-        // 两侧空位都塞不下 144px，选空得多的那一侧
-        assert_eq!(
-            pick_anchor(Some(rect(20, 0, 2480, 1200)), island, screen),
-            IslandAnchor::Right
-        );
-        assert_eq!(
-            pick_anchor(Some(rect(60, 0, 2480, 1200)), island, screen),
-            IslandAnchor::Left
-        );
-    }
-
-    #[test]
     fn fullscreen_app_hides_and_returns() {
         let t0 = Instant::now();
         let mut g = ModeGate::new();
@@ -661,20 +534,19 @@ mod tests {
 
     // ---- 以下为 T2 新增：布局与 --silent 显隐决策 ----
 
-    fn layout(anchor: IslandAnchor, hot: bool) -> Layout {
+    fn layout(hot: bool) -> Layout {
         Layout {
             scale: 1.5,
             screen: rect(0, 0, 2560, 1600),
             home: (1000, 300),
             hot,
-            anchor,
             island_pos: None,
         }
     }
 
     #[test]
     fn island_pos_override_centers_hot_growth() {
-        let mut l = layout(IslandAnchor::Center, false);
+        let mut l = layout(false);
         l.island_pos = Some((100, 900));
         assert_eq!(l.island(), rect(100, 900, 216, 51));
         l.hot = true;
@@ -687,25 +559,19 @@ mod tests {
 
     #[test]
     fn card_rect_is_home_at_logical_size() {
-        let l = layout(IslandAnchor::Center, false);
+        let l = layout(false);
         assert_eq!(l.card(), rect(1000, 300, 480, 300));
         assert_eq!(l.target(UiMode::Expanded), Some(rect(1000, 300, 480, 300)));
         assert_eq!(l.target(UiMode::Hidden), None);
     }
 
     #[test]
-    fn island_rect_follows_anchor_and_hot_size() {
-        let center = layout(IslandAnchor::Center, false);
+    fn island_rect_is_centered_and_grows_when_hot() {
+        let center = layout(false);
         assert_eq!(center.island(), rect((2560 - 216) / 2, 0, 216, 51));
         assert_eq!(center.island_center(), center.island());
 
-        let left = layout(IslandAnchor::Left, false);
-        assert_eq!(left.island(), rect(12, 0, 216, 51));
-
-        let right = layout(IslandAnchor::Right, false);
-        assert_eq!(right.island(), rect(2560 - 216 - 12, 0, 216, 51));
-
-        let hot = layout(IslandAnchor::Center, true);
+        let hot = layout(true);
         assert_eq!(hot.island(), rect((2560 - 243) / 2, 0, 243, 63));
     }
 
