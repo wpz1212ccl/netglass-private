@@ -88,8 +88,6 @@ const TIMER_NUM: usize = 3;
 const TIMER_FADE: usize = 4;
 /// 形变看门狗定时器 id（16 ms，判内容进场与形变收尾）。
 const TIMER_MORPH: usize = 5;
-/// 形变保险丝：弹簧异常时也必须收尾，不能卡在中间帧。
-const MORPH_TIMEOUT_MS: u64 = 2000;
 const TIMER_HOVER_INTENT: usize = 6;
 const HINT_MS: u64 = 6000;
 /// 全局快捷键 id（`RegisterHotKey`/`WM_HOTKEY` 共用）。
@@ -296,15 +294,8 @@ struct App {
     num_t0: Instant,
     num_last: Instant,
 
-    /// 形变状态机（P3-6）：None = 静止。
-    morph: Option<Morph>,
-    morph_timer_on: bool,
-    morph_alpha_step: u8,
-    /// 形变中间帧的纯形状绘制器（按当前矩形重画，不缩放整张卡片）。
+    morph: morph::MorphController,
     shapes: Option<render::ShapePainter>,
-    /// 隐藏/显示淡出（0..=255 全局 alpha，`FADE_MS` 内线性）。
-    fade: Option<Fade>,
-    fade_timer_on: bool,
 
     /// 最近一次左键抬起（双击判定用）与单调时钟基准。
     last_click: Option<input::Click>,
@@ -329,26 +320,6 @@ struct App {
     autostart_on: bool,
     /// 最近一次真正显示过的形态（隐藏前的），托盘重新显示时还原它。
     last_shown: mode::UiMode,
-}
-
-/// 一次形变：起点/终点矩形 + 形状弹簧与内容时间轴。
-struct Morph {
-    from: anim::Rect,
-    to: anim::Rect,
-    /// 目标形态（进场延迟与弹簧 delay 都由它决定）。
-    target: mode::UiMode,
-    t0: Instant,
-    /// 最近一帧的几何（几何线程回报，内容进场判据要读它）。
-    cur: anim::Rect,
-    /// 进场起点（相对 t0 的毫秒数）：None = 还在退场/纯形状阶段。
-    enter_at: Option<f64>,
-}
-
-/// 隐藏/显示的 220 ms 淡出（`.card.out`）。
-struct Fade {
-    t0: Instant,
-    /// true = 淡出到 0 后隐藏；false = 从 0 淡入。
-    out: bool,
 }
 
 impl App {
@@ -410,17 +381,8 @@ impl App {
         !self.locked.is_on() && self.hint_until.is_some_and(|t| Instant::now() < t)
     }
 
-    /// 内容不透明度：退场（旧内容淡出）→ 0（纯形状）→ 进场（新内容淡入）。
-    /// 不在形变中时恒为 1。
     fn content_alpha(&self) -> f32 {
-        let Some(m) = &self.morph else {
-            return 1.0;
-        };
-        let t = m.t0.elapsed().as_secs_f64() * 1000.0;
-        match m.enter_at {
-            None => morph::fade_out_alpha(t, m.target),
-            Some(at) => morph::content_in_alpha(t - at),
-        }
+        self.morph.content_alpha(Instant::now())
     }
 
     fn current_mode(&self) -> mode::UiMode {
@@ -443,10 +405,7 @@ impl App {
     /// `applied` 要等内容进场才切（中间帧仍按旧形态画），但点击/拖动发生在
     /// 途中时，用户看到的是正在变过去的那一态。
     fn effective_mode(&self) -> mode::UiMode {
-        match &self.morph {
-            Some(m) => m.target,
-            None => self.current_mode(),
-        }
+        self.morph.target().unwrap_or_else(|| self.current_mode())
     }
 
     fn repaint(&self) {
@@ -473,7 +432,10 @@ impl App {
     }
 
     fn window_alpha(&self) -> u8 {
-        let base = self.fade_alpha();
+        self.window_alpha_of(self.morph.fade_alpha(Instant::now()))
+    }
+
+    fn window_alpha_of(&self, base: u8) -> u8 {
         if self.view.egress == view::EgressState::AllDown {
             (u16::from(base) * 7 / 10) as u8
         } else {
@@ -481,26 +443,9 @@ impl App {
         }
     }
 
-    /// 淡出/淡入的全局 alpha（无淡出时 255）。
-    fn fade_alpha(&self) -> u8 {
-        let Some(f) = &self.fade else {
-            return 255;
-        };
-        let k = (f.t0.elapsed().as_secs_f64() * 1000.0 / morph::FADE_MS).clamp(0.0, 1.0);
-        let a = if f.out { 1.0 - k } else { k };
-        (a * 255.0).round() as u8
-    }
-
-    /// 形变中间帧：按当前矩形重画纯形状再 ULW（psize=当前矩形，1:1 不缩放）。
-    fn paint_shape_frame(&mut self, r: anim::Rect) {
-        let Some(m) = &self.morph else {
-            return;
-        };
-        let (from_w, to_w) = (m.from.w, m.to.w);
-        let radius = morph::morph_frame_radius(r, from_w, to_w, self.scale);
+    fn paint_shape(&mut self, r: anim::Rect, radius: f32, buffer: (i32, i32), alpha: u8) {
         if self.shapes.is_none() {
-            let (w, h) = self.shape_buffer();
-            match render::ShapePainter::new(w, h, self.scale) {
+            match render::ShapePainter::new(buffer.0, buffer.1, self.scale) {
                 Ok(s) => self.shapes = Some(s),
                 Err(e) => {
                     log_line(&format!("shape painter err {e:?}"));
@@ -508,7 +453,6 @@ impl App {
                 }
             }
         }
-        let alpha = self.window_alpha();
         let hwnd = self.hwnd;
         let shapes = self.shapes.as_ref().unwrap();
         if let Err(e) = shapes.paint(r.w, r.h, radius) {
@@ -520,29 +464,11 @@ impl App {
         }
     }
 
-    /// 形变帧缓冲区尺寸：要装得下弹簧过冲（实测 +7%）与两种形态的较大者。
-    fn shape_buffer(&self) -> (i32, i32) {
-        morph::shape_buffer(self.scale)
-    }
-
     /// 几何线程回报一帧矩形。形变中：**按当前矩形重画纯形状**再 ULW；
     /// 非形变（hover 放大、躲让、呼吸）：沿用当前画布按 psize 裁切呈现。
     fn on_geometry(&mut self, r: anim::Rect) {
-        if let Some(m) = &mut self.morph {
-            m.cur = r;
-            // 退场窗口内还没进入纯形状阶段：旧内容仍在淡出，别让形状帧盖上去。
-            // 进场阶段由正文接管，几何线程的帧一律忽略（避免形状帧盖住文字）。
-            if m.enter_at.is_some() {
-                return;
-            }
-            let t = m.t0.elapsed().as_secs_f64() * 1000.0;
-            if t < morph::retreat_ms(m.target) {
-                return;
-            }
-            self.paint_shape_frame(r);
-            if let Ok(mut g) = PRESENTED.lock() {
-                *g = r;
-            }
+        if self.morph.is_morphing() {
+            self.pump_morph(Some(r));
             return;
         }
         // 岛态 hover 放大 / 躲让：画布尺寸可能和目标不同，先按目标重建。
@@ -575,11 +501,9 @@ impl App {
             reassert_topmost(self.hwnd.0 as isize);
         }
         // 形变途中目标没变：不重开动画（形态线程 260 ms 一拍会重复报同一形态）。
-        if let Some(morph) = &self.morph {
-            if morph.target == m {
-                MODE.store(code, Ordering::Relaxed);
-                return;
-            }
+        if self.morph.target() == Some(m) {
+            MODE.store(code, Ordering::Relaxed);
+            return;
         }
         if self.applied == code && self.visible {
             return;
@@ -619,12 +543,8 @@ impl App {
                 self.timer_on = false;
             }
             if self.visible {
-                // `.card.out` 220 ms 淡出画完再隐藏（对照 fade_out）。
-                self.fade = Some(Fade {
-                    t0: Instant::now(),
-                    out: true,
-                });
-                self.sync_fade_timer();
+                self.morph.fade(Instant::now(), true);
+                self.pump_morph(None);
             }
             return;
         }
@@ -654,12 +574,8 @@ impl App {
             VISIBLE_FLAG.store(1, Ordering::Relaxed);
             reassert_topmost(self.hwnd.0 as isize);
             anim::snap_to(target);
-            // 显示走 220 ms 淡入（`enter()` 的语义：内容已就绪，只淡不闪）
-            self.fade = Some(Fade {
-                t0: Instant::now(),
-                out: false,
-            });
-            self.sync_fade_timer();
+            self.morph.fade(Instant::now(), false);
+            self.pump_morph(None);
             self.sync_timer();
             return;
         }
@@ -676,145 +592,109 @@ impl App {
         }
 
         // 形变：内容退场 → 形状弹簧逐帧重绘 → 内容进场（morph.rs 的时间轴）。
-        self.fade = None;
-        self.sync_fade_timer();
         // 起点帧：旧形态内容 + 旧矩形（接下来 120 ms 内淡出，只剩形状）。
+        self.morph.begin(Instant::now(), from, target, m);
         if self.ui.w != from.w || self.ui.h != from.h {
             self.ensure_ui(from);
         }
-        self.morph = Some(Morph {
-            from,
-            to: target,
-            target: m,
-            t0: Instant::now(),
-            cur: from,
-            enter_at: None,
-        });
-        self.morph_alpha_step = 16;
         self.repaint();
         self.present_rect(from);
         anim::animate_to(target, mode::motion_for(m));
-        self.sync_morph_timer();
+        self.pump_morph(None);
         self.sync_timer();
     }
 
-    /// 形变收尾：目标尺寸的内容整帧画好再呈现。
-    fn finish_morph(&mut self) {
-        let Some(m) = self.morph.take() else {
-            return;
-        };
-        self.applied = mode::mode_code(m.target);
+    fn finish_morph(&mut self, target: mode::UiMode, to: anim::Rect) {
+        self.applied = mode::mode_code(target);
         MODE.store(self.applied, Ordering::Relaxed);
-        self.ensure_ui(m.to);
+        self.ensure_ui(to);
         self.repaint();
-        self.present_rect(m.to);
-        self.sync_morph_timer();
+        self.present_rect(to);
+        self.pump_morph(None);
         self.sync_timer();
     }
 
     fn stop_morph(&mut self) {
-        self.morph = None;
+        self.morph.stop();
         self.shapes = None;
-        self.sync_morph_timer();
+        self.pump_morph(None);
     }
 
-    /// 16 ms 形变定时器：只在形变进行中运行（阶段推进、进场判据、看门狗）。
-    fn sync_morph_timer(&mut self) {
-        let need = self.morph.is_some() && self.visible;
-        if need && !self.morph_timer_on {
-            unsafe {
-                let _ = SetTimer(Some(self.hwnd), TIMER_MORPH, 16, None);
+    fn pump_morph(&mut self, geometry: Option<anim::Rect>) {
+        let input = morph::MorphInput {
+            geometry,
+            visible: self.visible,
+            reduced_motion: anim::reduced_motion(),
+            scale: self.scale,
+        };
+        let effects = self.morph.tick(Instant::now(), &input);
+        self.run_morph_effects(effects);
+    }
+
+    fn run_morph_effects(&mut self, effects: morph::Effects) {
+        for effect in effects {
+            match effect {
+                morph::Effect::Repaint => self.repaint(),
+                morph::Effect::PresentCurrent => {
+                    let r = *PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
+                    self.present_rect(r);
+                }
+                morph::Effect::Present(r) => self.present_rect(r),
+                morph::Effect::Snap(r) => anim::snap_to(r),
+                morph::Effect::ShapePaint {
+                    rect,
+                    radius,
+                    alpha,
+                    buffer,
+                } => {
+                    let alpha = self.window_alpha_of(alpha);
+                    self.paint_shape(rect, radius, buffer, alpha);
+                    if let Ok(mut g) = PRESENTED.lock() {
+                        *g = rect;
+                    }
+                }
+                morph::Effect::EnterContent { to } => self.enter_content(to),
+                morph::Effect::Finished { target, to } => self.finish_morph(target, to),
+                morph::Effect::Watchdog { elapsed_ms, error } => {
+                    log_line(&format!("morph watchdog: t={elapsed_ms:.0} err={error:.3}"))
+                }
+                morph::Effect::Hide => {
+                    unsafe {
+                        let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    }
+                    self.visible = false;
+                    VISIBLE_FLAG.store(0, Ordering::Relaxed);
+                }
+                morph::Effect::Timer { kind, on } => self.set_morph_timer(kind, on),
             }
-            self.morph_timer_on = true;
-        } else if !need && self.morph_timer_on {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), TIMER_MORPH);
-            }
-            self.morph_timer_on = false;
         }
     }
 
-    /// 形变三阶段推进：
-    /// 1. **退场**（0 → 弹簧 delay）：旧形态内容淡出，窗口还停在起点矩形；
-    /// 2. **纯形状**（delay → 几何落定）：几何线程每帧重画形状，一帧文字都没有；
-    /// 3. **进场**：几何落定后按目标尺寸画正文，260 ms 淡入。
-    ///
-    /// 进场不等 `enter_delay`（250/360 ms）而等几何落定，是因为原生没有 WebView
-    /// 在中间尺寸里重排文字的能力——差几个像素画上去就是被拉伸的字。落定时刻
-    /// 实测：展开 ≈500 ms、收回 ≈400 ms，与前端 360/250 ms 的观感同量级。
+    fn set_morph_timer(&mut self, kind: morph::TimerKind, on: bool) {
+        let timer = match kind {
+            morph::TimerKind::Morph => TIMER_MORPH,
+            morph::TimerKind::Fade => TIMER_FADE,
+        };
+        unsafe {
+            if on {
+                let _ = SetTimer(Some(self.hwnd), timer, 16, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), timer);
+            }
+        }
+    }
+
     fn on_morph_timer(&mut self) {
-        let Some(m) = &self.morph else {
-            self.sync_morph_timer();
-            return;
-        };
-        let t = m.t0.elapsed().as_secs_f64() * 1000.0;
-        let (cur, target, to, enter_at) = (m.cur, m.target, m.to, m.enter_at);
-
-        // 阶段 3：内容已在淡入，只等它走完（此阶段不再看几何/看门狗）。
-        if let Some(at) = enter_at {
-            if t - at >= morph::CONTENT_IN_MS {
-                self.finish_morph();
-                return;
-            }
-            let alpha = self.content_alpha();
-            let step = (alpha * 16.0).round() as u8;
-            if step != self.morph_alpha_step {
-                self.morph_alpha_step = step;
-                self.repaint();
-                self.present_rect(to);
-            }
-            return;
-        }
-
-        // 保险丝：弹簧异常（几何线程没回报）也必须收尾，且只触发一次。
-        if t >= MORPH_TIMEOUT_MS as f64 {
-            log_line(&format!(
-                "morph watchdog: t={t:.0} err={:.3}",
-                morph::size_error(cur, to)
-            ));
-            self.begin_content_enter(t);
-            return;
-        }
-
-        // 阶段 1：退场（旧内容淡出，窗口仍停在起点矩形）。
-        if t < morph::retreat_ms(target) {
-            let alpha = self.content_alpha();
-            let step = (alpha * 16.0).round() as u8;
-            if step != self.morph_alpha_step {
-                self.morph_alpha_step = step;
-                self.repaint();
-                self.present_rect(cur);
-            }
-            return;
-        }
-
-        // 阶段 2：纯形状。几何线程逐帧重画；等到尺寸误差 ≤1.5% 才允许文字进场。
-        if !morph::content_ready(t, target, cur, to) {
-            return;
-        }
-        // 残余 ≤1.5%：吸附掉，之后几何线程不再发帧。
-        anim::snap_to(to);
-        self.begin_content_enter(t);
+        self.pump_morph(None);
     }
 
-    /// 切到目标形态、按目标尺寸整帧画好（文字从此第一次出现），进入淡入阶段。
-    fn begin_content_enter(&mut self, t_ms: f64) {
-        let Some(m) = &self.morph else {
+    fn enter_content(&mut self, to: anim::Rect) {
+        let Some(target) = self.morph.target() else {
             return;
         };
-        let to = m.to;
-        let target = m.target;
-        anim::snap_to(to);
         self.applied = mode::mode_code(target);
         MODE.store(self.applied, Ordering::Relaxed);
         self.ensure_ui(to);
-        if let Some(m) = &mut self.morph {
-            m.cur = to;
-            m.enter_at = Some(t_ms);
-        }
-        self.morph_alpha_step = 0;
-        self.repaint();
-        self.present_rect(to);
     }
 
     /// 左键单击（未拖动）：双击 = 卡片收回胶囊；胶囊单击 = 展开 8 秒。
@@ -872,50 +752,15 @@ impl App {
         }
     }
 
-    /// 220 ms 淡出/淡入定时器：只在 fade 进行中运行。
-    fn sync_fade_timer(&mut self) {
-        let need = self.fade.is_some() && self.visible;
-        if need && !self.fade_timer_on {
-            unsafe {
-                let _ = SetTimer(Some(self.hwnd), TIMER_FADE, 16, None);
-            }
-            self.fade_timer_on = true;
-        } else if !need && self.fade_timer_on {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), TIMER_FADE);
-            }
-            self.fade_timer_on = false;
-        }
-    }
-
     fn on_fade_timer(&mut self) {
-        let Some(f) = &self.fade else {
-            self.sync_fade_timer();
-            return;
-        };
-        let done = f.t0.elapsed().as_secs_f64() * 1000.0 >= morph::FADE_MS;
-        let out = f.out;
-        let r = *PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
-        self.present_rect(r);
-        if !done {
-            return;
-        }
-        self.fade = None;
-        self.sync_fade_timer();
-        if out {
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-            }
-            self.visible = false;
-            VISIBLE_FLAG.store(0, Ordering::Relaxed);
-        }
+        self.pump_morph(None);
     }
 
     /// 岛态呼吸/颜色过渡的 66 ms 定时器开关（D1：15 fps，DC/隐藏/展开暂停）。
     fn sync_timer(&mut self) {
         let island = self.current_mode() == mode::UiMode::Island && self.visible;
         // 形变期间呼吸暂停（`.morphing` 里点也一起退场，对照 updateBreathe 的 morphNow）。
-        let morphing = self.morph.is_some();
+        let morphing = self.morph.is_morphing();
         self.breathe_on = island::should_breathe(island, self.battery, !self.visible, morphing);
         let need = island && (self.breathe_on || !self.tint.settled());
         if need && !self.timer_on {
@@ -943,7 +788,8 @@ impl App {
         self.last_tick = now;
         self.tint.step(dt);
         // 形变期间呼吸暂停，也不许 repaint（纯形状帧由 morph 独占）。
-        if self.current_mode() != mode::UiMode::Island || !self.visible || self.morph.is_some() {
+        if self.current_mode() != mode::UiMode::Island || !self.visible || self.morph.is_morphing()
+        {
             return;
         }
         self.repaint();
@@ -993,7 +839,7 @@ impl App {
 
     fn on_hover_intent(&mut self) {
         self.kill_hover_intent();
-        if !self.visible || self.morph.is_some() || self.drag.is_some() {
+        if !self.visible || self.morph.is_morphing() || self.drag.is_some() {
             return;
         }
         if self.hover {
@@ -1029,8 +875,8 @@ impl App {
         };
         // 形变途中：只把落点改成新的胶囊尺寸，弹簧继续朝它跑（速度连续）。
         // 不重开 morph 时间轴，也不动内容——中间帧仍然只有形状。
-        if let Some(m) = &mut self.morph {
-            m.to = target;
+        if self.morph.is_morphing() {
+            self.morph.retarget(target);
             anim::animate_to(target, mode::HOVER_MOTION);
             return;
         }
@@ -1088,7 +934,7 @@ impl App {
         if self.hover_anim.done(now) {
             self.hover_anim.finish();
         }
-        if self.visible && self.morph.is_none() {
+        if self.visible && !self.morph.is_morphing() {
             self.repaint();
             let r = *PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
             self.present_rect(r);
@@ -1135,7 +981,7 @@ impl App {
         if !self.visible {
             return;
         }
-        if self.morph.is_some() {
+        if self.morph.is_morphing() {
             return;
         }
         if self.current_mode() == mode::UiMode::Expanded {
@@ -1199,7 +1045,7 @@ impl App {
         let tick = self.numbers.tick(now, dt);
         if tick.render {
             self.apply_number_values();
-            if self.visible && self.morph.is_none() {
+            if self.visible && !self.morph.is_morphing() {
                 self.repaint();
                 let r = *PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
                 self.present_rect(r);
@@ -1486,7 +1332,10 @@ impl App {
 
     /// 只在"展开且落定"时把当前矩形当作桌面锚点（对照 remember_expanded_pos）。
     fn expanded_home(&self) -> Option<(i32, i32)> {
-        if !self.visible || self.current_mode() != mode::UiMode::Expanded || self.morph.is_some() {
+        if !self.visible
+            || self.current_mode() != mode::UiMode::Expanded
+            || self.morph.is_morphing()
+        {
             return None;
         }
         let r = *PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1502,7 +1351,7 @@ impl App {
     }
 
     fn maybe_show_hint(&mut self) {
-        if self.cfg.seen_gesture_hint || !self.visible || self.morph.is_some() {
+        if self.cfg.seen_gesture_hint || !self.visible || self.morph.is_morphing() {
             return;
         }
         if self.current_mode() != mode::UiMode::Expanded || self.hint_active() {
@@ -1535,7 +1384,7 @@ impl App {
         }
         if self.active {
             self.active = false;
-            if self.visible && self.morph.is_none() {
+            if self.visible && !self.morph.is_morphing() {
                 self.repaint();
                 let r = *PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
                 self.present_rect(r);
@@ -1677,7 +1526,7 @@ impl App {
             };
         }
         anim::snap_to(clamped);
-        if self.visible && self.morph.is_none() {
+        if self.visible && !self.morph.is_morphing() {
             self.repaint();
             self.present_rect(clamped);
         }
@@ -2768,7 +2617,11 @@ fn morph_frame(ms: f64, args: &[String]) -> Result<()> {
     };
     let motion = mode::motion_for(target);
     let r = anim::rect_at(from, to, motion, ms);
-    let radius = morph::morph_frame_radius(r, from.w, to.w, scale);
+    let mut ctl = morph::MorphController::new();
+    let t0 = Instant::now();
+    ctl.begin(t0, from, to, target);
+    let now = t0 + Duration::from_millis(ms as u64);
+    let radius = ctl.shape_frame(r, scale).unwrap().radius;
 
     let cfg = window::WindowConfig {
         x: r.x,
@@ -2780,9 +2633,9 @@ fn morph_frame(ms: f64, args: &[String]) -> Result<()> {
     let hwnd = window::create_window(&cfg, Some(bench_proc))?;
     // 退场窗口内窗口仍停在起点矩形、内容是旧形态淡出 → 用真实渲染器画旧形态内容；
     // delay 走完才是纯形状帧。两条路径与运行时逐字对应，截图不是另一套近似。
-    let retreat = morph::retreat_ms(target);
+    let retreat = ctl.retreat_ms();
     let (pr, content) = if ms < retreat {
-        let alpha = morph::fade_out_alpha(ms, target);
+        let alpha = ctl.content_alpha(now);
         (from, format!("content-fade alpha={alpha:.2}"))
     } else {
         (r, "shape-only".to_string())
@@ -2791,7 +2644,7 @@ fn morph_frame(ms: f64, args: &[String]) -> Result<()> {
         let surf = window::Surface::new(None, pr.w, pr.h)?;
         let renderer = render::Renderer::new(surf.mem_dc, pr.w, pr.h, scale)?;
         let mut f = demo_frame(vec![0.0; HIST]);
-        f.content_alpha = morph::fade_out_alpha(ms, target);
+        f.content_alpha = ctl.content_alpha(now);
         if from_mode == mode::UiMode::Island {
             f.title.clear();
             f.state.clear();
@@ -3119,12 +2972,8 @@ fn run(args: &[String]) -> Result<()> {
         number_timer_on: false,
         num_t0: Instant::now(),
         num_last: Instant::now(),
-        morph: None,
-        morph_timer_on: false,
-        morph_alpha_step: u8::MAX,
+        morph: morph::MorphController::new(),
         shapes: None,
-        fade: None,
-        fade_timer_on: false,
         last_click: None,
         last_click_mode: None,
         click_t0: Instant::now(),
@@ -3689,10 +3538,6 @@ fn bench() -> Result<()> {
         "island paint+present: {:.3} ms/frame (300 frames)",
         t0.elapsed().as_secs_f64() * 1000.0 / 300.0
     );
-    // 形变中间帧（纯形状）成本：每帧按当前矩形重画圆角矩形 + ULW。
-    // spec §6 基线表里的「纯形状」项就是它。
-    let (bw, bh) = morph::shape_buffer(scale);
-    let shape = render::ShapePainter::new(bw, bh, scale)?;
     let from = mode::Layout {
         scale,
         screen: screen_rect(),
@@ -3702,6 +3547,10 @@ fn bench() -> Result<()> {
     };
     let island_r = from.target(mode::UiMode::Island).unwrap();
     let card_r = from.target(mode::UiMode::Expanded).unwrap();
+    let mut ctl = morph::MorphController::new();
+    ctl.begin(Instant::now(), island_r, card_r, mode::UiMode::Expanded);
+    let (bw, bh) = ctl.shape_frame(island_r, scale).unwrap().buffer;
+    let shape = render::ShapePainter::new(bw, bh, scale)?;
     let motion = mode::motion_for(mode::UiMode::Expanded);
     let n = 120;
     let frames: Vec<anim::Rect> = (0..n)
@@ -3709,7 +3558,7 @@ fn bench() -> Result<()> {
         .collect();
     let t0 = std::time::Instant::now();
     for r in &frames {
-        let radius = morph::morph_frame_radius(*r, island_r.w, card_r.w, scale);
+        let radius = ctl.shape_frame(*r, scale).unwrap().radius;
         shape.paint(r.w, r.h, radius)?;
     }
     println!(
@@ -3730,7 +3579,7 @@ fn bench() -> Result<()> {
     );
     let t0 = std::time::Instant::now();
     for r in &frames {
-        let radius = morph::morph_frame_radius(*r, island_r.w, card_r.w, scale);
+        let radius = ctl.shape_frame(*r, scale).unwrap().radius;
         shape.paint(r.w, r.h, radius)?;
         window::present_dc(bench_hwnd, shape.dc(), r.x, r.y, r.w, r.h, 255)?;
     }
