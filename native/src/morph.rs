@@ -99,11 +99,9 @@ pub fn shape_progress(from_w: i32, to_w: i32, w: i32) -> f32 {
     ((w - from_w) as f32 / span).clamp(0.0, 1.4)
 }
 
-/// 形变中的圆角半径（物理 px）：卡片 35 px squircle ↔ 胶囊 h/2。
-/// 中间帧用普通圆角矩形降级（P3-1 允许），半径按进度插值。
 pub fn morph_radius(t: f32, w: f32, h: f32, scale: f32) -> f32 {
     let card_r = crate::card::RADIUS * scale;
-    let cap_r = (21.0 * scale).min(h / 2.0);
+    let cap_r = (crate::mode::CAPSULE_RADIUS as f32 * scale).min(h / 2.0);
     let r = card_r + (cap_r - card_r) * t.clamp(0.0, 1.0);
     r.min(w / 2.0).min(h / 2.0)
 }

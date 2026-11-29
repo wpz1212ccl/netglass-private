@@ -27,9 +27,6 @@ pub fn content_right(card_w: f32) -> f32 {
     card_w - PAD_X
 }
 
-/// 卡片高度（逻辑 px）——CSS 窗口 320×200。
-pub const CARD_H: f32 = 200.0;
-
 /// 左上角超椭圆四分之一：从 (0, r)（左边切线点）到 (r, 0)（上边切线点）。
 /// u = cos^(2/n)θ、v = sin^(2/n)θ 保证 uⁿ+vⁿ=1。
 pub fn corner_points(r: f32, n: f32, steps: usize) -> Vec<(f32, f32)> {
@@ -93,7 +90,7 @@ pub struct DetailsLayout {
 pub fn details_layout(line_height: f32, ascent: f32) -> DetailsLayout {
     let span_h = DETAILS_SPAN_PAD + line_height;
     let total = line_height * 2.0 + span_h;
-    let gap = ((CARD_H - DETAILS_BOTTOM - DETAILS_TOP) - total) / 2.0;
+    let gap = ((crate::mode::CARD_H as f32 - DETAILS_BOTTOM - DETAILS_TOP) - total) / 2.0;
     let rows = [
         DETAILS_TOP,
         DETAILS_TOP + line_height + gap,
@@ -252,6 +249,7 @@ pub struct DetailRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode;
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3
@@ -259,25 +257,28 @@ mod tests {
 
     #[test]
     fn squircle_corner_hits_tangent_points_and_is_monotonic() {
-        let pts = corner_points(35.0, 4.0, 16);
+        let pts = corner_points(RADIUS, EXPONENT, 16);
         assert_eq!(pts.len(), 17);
-        assert!(close(pts[0].0, 0.0) && close(pts[0].1, 35.0), "左边切线点");
+        assert!(
+            close(pts[0].0, 0.0) && close(pts[0].1, RADIUS),
+            "左边切线点"
+        );
         let last = pts[pts.len() - 1];
-        assert!(close(last.0, 35.0) && close(last.1, 0.0), "上边切线点");
+        assert!(close(last.0, RADIUS) && close(last.1, 0.0), "上边切线点");
         for w in pts.windows(2) {
             assert!(w[1].0 >= w[0].0 - 1e-4, "x 单调递增");
             assert!(w[1].1 <= w[0].1 + 1e-4, "y 单调递减");
         }
         // 超椭圆 n=4 在 45° 处的半径是 r·(1-2^-1/4) ≈ 0.1591r。
         let mid = pts[8];
-        assert!(close(mid.0, 35.0 * (1.0 - 0.5f32.powf(0.25))));
+        assert!(close(mid.0, RADIUS * (1.0 - 0.5f32.powf(0.25))));
         assert!(close(mid.1, mid.0));
     }
 
     #[test]
     fn outline_stays_inside_card_and_closes() {
-        let (w, h, r) = (320.0, 200.0, 35.0);
-        let pts = outline(w, h, r, 4.0, 8);
+        let (w, h, r) = (mode::CARD_W as f32, mode::CARD_H as f32, RADIUS);
+        let pts = outline(w, h, r, EXPONENT, 8);
         assert_eq!(pts.len(), 36);
         for (x, y) in &pts {
             assert!(*x >= -1e-4 && *x <= w + 1e-4, "x={x} 越界");
@@ -290,7 +291,7 @@ mod tests {
 
     #[test]
     fn outside_distance_matches_squircle() {
-        let (w, h, r, n) = (320.0, 200.0, 35.0, 4.0);
+        let (w, h, r, n) = (mode::CARD_W as f32, mode::CARD_H as f32, RADIUS, EXPONENT);
         // 中心与直边内侧为负。
         assert!(outside_distance(w / 2.0, h / 2.0, w, h, r, n) < 0.0);
         assert!(outside_distance(w / 2.0, 0.5, w, h, r, n) < 0.0);
@@ -309,7 +310,10 @@ mod tests {
     fn num_baseline_centers_natural_line_in_46px_box() {
         // Inter 46px 自然行高 ≈ 55.7、ascent ≈ 44.6。
         let b = num_baseline(55.7, 44.6);
-        assert!(close(b, 56.0 + (46.0 - 55.7) / 2.0 + 44.6), "baseline={b}");
+        assert!(
+            close(b, MAIN_Y + (MAIN_H - 55.7) / 2.0 + 44.6),
+            "baseline={b}"
+        );
     }
 
     #[test]
@@ -318,7 +322,10 @@ mod tests {
         assert!(close(l.baselines[0], 115.7));
         // 第三行文本底部正好落在 top:106 + bottom:12 的容器底。
         let row3_top = l.baselines[2] - 9.7 - DETAILS_SPAN_PAD;
-        assert!(close(row3_top + DETAILS_SPAN_PAD + 12.7, 200.0 - 12.0));
+        assert!(close(
+            row3_top + DETAILS_SPAN_PAD + 12.7,
+            mode::CARD_H as f32 - DETAILS_BOTTOM
+        ));
         assert!(close(l.border_y, row3_top + 3.0));
         assert!(l.baselines[0] < l.baselines[1] && l.baselines[1] < l.baselines[2]);
     }

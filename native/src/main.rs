@@ -957,7 +957,7 @@ impl App {
                 let _ = SetTimer(
                     Some(self.hwnd),
                     TIMER_BREATHE,
-                    island::BREATHE_TICK.as_millis() as u32,
+                    mode::BREATHE_TICK.as_millis() as u32,
                     None,
                 );
             }

@@ -20,6 +20,7 @@ use crate::card;
 use crate::font;
 use crate::fx;
 use crate::island;
+use crate::mode;
 use crate::window;
 
 /// 呼吸灯一帧的绘制参数（颜色/光晕/透明度/缩放由 main.rs 的相位表算好）。
@@ -29,7 +30,6 @@ pub struct DotPaint {
     pub glow: f32,
     pub alpha: f32,
     pub scale: f32,
-    /// 呼吸相位索引（0..island::BREATHE_PHASES），用于挑预渲染帧。
     pub phase: u8,
 }
 
@@ -1193,7 +1193,7 @@ impl Renderer {
     /// 曲线坐标映射：viewBox 320×66 → 卡片上的 276×56（preserveAspectRatio=none）。
     fn chart_rect(&self) -> (f32, f32, f32, f32) {
         let left = self.p(card::PAD_X);
-        let top = self.p(card::CARD_H - card::CHART_H);
+        let top = self.p(mode::CARD_H as f32 - card::CHART_H);
         let (cw, ch) = self.chart_size();
         (left, top, cw, ch)
     }
@@ -1819,7 +1819,7 @@ impl Renderer {
                 Some(t) => (
                     t.tile,
                     Some(t.surface.mem_dc),
-                    f.dot.phase.min(island::BREATHE_PHASES - 1),
+                    f.dot.phase.min(mode::BREATHE_PHASES - 1),
                 ),
                 None => (0, None, 0),
             }
@@ -2082,14 +2082,14 @@ impl Renderer {
             *cache = Some(DotTiles {
                 key: String::new(),
                 tile,
-                surface: window::Surface::new(None, tile * island::BREATHE_PHASES as i32, tile)?,
+                surface: window::Surface::new(None, tile * mode::BREATHE_PHASES as i32, tile)?,
             });
         }
         let t = cache.as_mut().unwrap();
         let rect = RECT {
             left: 0,
             top: 0,
-            right: tile * island::BREATHE_PHASES as i32,
+            right: tile * mode::BREATHE_PHASES as i32,
             bottom: tile,
         };
         unsafe {
@@ -2101,9 +2101,10 @@ impl Renderer {
                 self.rt.Clear(Some(&c(0, 0, 0, 0.0)));
                 self.rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             }
-            for i in 0..island::BREATHE_PHASES {
-                let (alpha, scale) =
-                    island::breathe_at(i as f64 / island::BREATHE_PHASES as f64 * 2000.0);
+            for i in 0..mode::BREATHE_PHASES {
+                let (alpha, scale) = island::breathe_at(
+                    i as f64 / mode::BREATHE_PHASES as f64 * mode::BREATHE_PERIOD_MS,
+                );
                 let m = Matrix3x2::translation((i as i32 * tile) as f32, 0.0);
                 unsafe {
                     self.rt.SetTransform(&m);
@@ -2173,7 +2174,7 @@ impl Renderer {
                     tile,
                     tile,
                     strip_dc,
-                    (i % island::BREATHE_PHASES as usize) as i32 * tile,
+                    (i % mode::BREATHE_PHASES as usize) as i32 * tile,
                     0,
                     tile,
                     tile,

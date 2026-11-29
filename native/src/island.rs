@@ -3,9 +3,8 @@
 //! 这里只放不依赖 Win32/D2D 的决策，便于单测；绘制与定时器在 render.rs / main.rs。
 //! 数值标尺为 `.mdot` / `breatheTick` / `.pillbg`。
 
-use std::time::Duration;
-
 use crate::facts::{SystemTheme, ThemeChoice};
+use crate::mode::{BREATHE_PERIOD_MS, BREATHE_PHASES, CAPSULE_RADIUS};
 
 /// 呼吸灯三态色（对照 `.mdot` / `.mdot.acc` / `.mdot.acc.cat`）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -51,20 +50,14 @@ pub fn dot_color(accelerating: &[String]) -> DotColor {
     }
 }
 
-/// 2 s 呼吸周期：t 归一化后 s = 0.5 - 0.5cos(2πt)，
-/// opacity = 1 - 0.45s，scale = 1 - 0.2s（对照 breatheTick）。
 pub fn breathe_at(elapsed_ms: f64) -> (f32, f32) {
-    let t = elapsed_ms.rem_euclid(2000.0) / 2000.0;
+    let t = elapsed_ms.rem_euclid(BREATHE_PERIOD_MS) / BREATHE_PERIOD_MS;
     let s = 0.5 - 0.5 * (t * std::f64::consts::TAU).cos();
     ((1.0 - 0.45 * s) as f32, (1.0 - 0.2 * s) as f32)
 }
 
-/// 预渲染的呼吸相位帧数：66 ms 一拍、2 s 周期约 30 拍，32 帧足够平滑。
-pub const BREATHE_PHASES: u8 = 32;
-
-/// 当前相位索引（0..BREATHE_PHASES），用于挑预渲染帧。
 pub fn breathe_phase(elapsed_ms: f64) -> u8 {
-    let t = elapsed_ms.rem_euclid(2000.0) / 2000.0;
+    let t = elapsed_ms.rem_euclid(BREATHE_PERIOD_MS) / BREATHE_PERIOD_MS;
     ((t * BREATHE_PHASES as f64) as u8).min(BREATHE_PHASES - 1)
 }
 
@@ -79,8 +72,6 @@ pub fn should_breathe(island: bool, battery: bool, hidden: bool, morph: bool) ->
     )
 }
 
-/// 当前呼吸相位表（66 ms 驱动 ≤15 fps）。
-pub const BREATHE_TICK: Duration = Duration::from_millis(66);
 /// 三态色插值时长（CSS transition .4s）。
 pub const COLOR_FADE_SECS: f64 = 0.4;
 
@@ -173,11 +164,9 @@ pub fn glass_brightness(hot: bool, active: bool) -> f32 {
     }
 }
 
-/// 胶囊圆角：CSS 21px 在 34px 高上会被按比例钳到 h/2（真胶囊），
-/// 悬浮 42px 高时正好是 21px。
 pub fn capsule_radius(w: f32, h: f32, scale: f32) -> f32 {
     let _ = w;
-    (21.0 * scale).min(h / 2.0)
+    (CAPSULE_RADIUS as f32 * scale).min(h / 2.0)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -294,6 +283,7 @@ pub fn breathe_enabled(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode;
 
     fn names(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
@@ -317,37 +307,50 @@ mod tests {
 
     #[test]
     fn breathe_phase_matches_css_table() {
+        let period = BREATHE_PERIOD_MS;
         let (o0, s0) = breathe_at(0.0);
         assert!(close(o0, 1.0) && close(s0, 1.0), "t=0 静态满亮");
 
-        let (o500, s500) = breathe_at(500.0);
+        let (o500, s500) = breathe_at(period / 4.0);
         assert!(
             close(o500, 0.775) && close(s500, 0.9),
             "t=0.25: {o500},{s500}"
         );
 
-        let (o1000, s1000) = breathe_at(1000.0);
+        let (o1000, s1000) = breathe_at(period / 2.0);
         assert!(
             close(o1000, 0.55) && close(s1000, 0.8),
             "t=0.5: {o1000},{s1000}"
         );
 
-        let (o1500, s1500) = breathe_at(1500.0);
+        let (o1500, s1500) = breathe_at(period * 0.75);
         assert!(close(o1500, 0.775) && close(s1500, 0.9));
 
-        let (o2000, s2000) = breathe_at(2000.0);
+        let (o2000, s2000) = breathe_at(period);
         assert!(close(o2000, 1.0) && close(s2000, 1.0), "2 s 周期回到起点");
-        let (o2500, s2500) = breathe_at(2500.0);
+        let (o2500, s2500) = breathe_at(period * 1.25);
         assert!(close(o2500, 0.775) && close(s2500, 0.9), "相位按 2 s 取模");
     }
 
     #[test]
     fn breathe_phase_maps_cycle_to_tiles() {
         assert_eq!(breathe_phase(0.0), 0);
-        assert_eq!(breathe_phase(1000.0), 16, "半周期");
-        assert_eq!(breathe_phase(1999.0), 31, "末帧不越界");
-        assert_eq!(breathe_phase(2000.0), 0, "2 s 回到首帧");
-        assert_eq!(breathe_phase(2500.0), 8, "相位按 2 s 取模");
+        assert_eq!(
+            breathe_phase(BREATHE_PERIOD_MS / 2.0),
+            BREATHE_PHASES / 2,
+            "半周期"
+        );
+        assert_eq!(
+            breathe_phase(BREATHE_PERIOD_MS - 1.0),
+            BREATHE_PHASES - 1,
+            "末帧不越界"
+        );
+        assert_eq!(breathe_phase(BREATHE_PERIOD_MS), 0, "2 s 回到首帧");
+        assert_eq!(
+            breathe_phase(BREATHE_PERIOD_MS * 1.25),
+            BREATHE_PHASES / 4,
+            "相位按 2 s 取模"
+        );
     }
 
     #[test]
@@ -406,14 +409,19 @@ mod tests {
 
     #[test]
     fn capsule_radius_clamps_to_half_height() {
-        assert!(close(capsule_radius(216.0, 51.0, 1.5), 25.5));
-        assert!(close(capsule_radius(243.0, 63.0, 1.5), 31.5));
-        assert!(
-            close(capsule_radius(144.0, 34.0, 1.0), 17.0),
-            "21px 被钳到 h/2"
-        );
-        assert!(close(capsule_radius(162.0, 42.0, 1.0), 21.0));
-        assert!(close(capsule_radius(200.0, 34.0, 1.0), 17.0));
+        let (w, h) = (mode::ISLAND_W as f32, mode::ISLAND_H as f32);
+        let (hot_w, hot_h) = (mode::ISLAND_HOT_W as f32, mode::ISLAND_HOT_H as f32);
+        assert!(close(capsule_radius(w * 1.5, h * 1.5, 1.5), h * 0.75));
+        assert!(close(
+            capsule_radius(hot_w * 1.5, hot_h * 1.5, 1.5),
+            CAPSULE_RADIUS as f32 * 1.5
+        ));
+        assert!(close(capsule_radius(w, h, 1.0), h / 2.0), "胶囊被钳到 h/2");
+        assert!(close(
+            capsule_radius(hot_w, hot_h, 1.0),
+            CAPSULE_RADIUS as f32
+        ));
+        assert!(close(capsule_radius(300.0, h, 1.0), h / 2.0));
     }
 
     #[test]

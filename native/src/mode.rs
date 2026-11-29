@@ -141,6 +141,10 @@ pub const ISLAND_H: f64 = 34.0;
 // 悬浮时窗口弹簧放大到 162x42；窗口始终等于可见胶囊，没有透明留白。
 pub const ISLAND_HOT_W: f64 = 162.0;
 pub const ISLAND_HOT_H: f64 = 42.0;
+pub const CAPSULE_RADIUS: f64 = 21.0;
+pub const BREATHE_PERIOD_MS: f64 = 2000.0;
+pub const BREATHE_PHASES: u8 = 32;
+pub const BREATHE_TICK: Duration = Duration::from_millis(66);
 /// 首次运行没有可用配置时，卡片中心落在屏幕的这个比例位置（上部居中）。
 pub const HOME_CX: f64 = 0.50;
 pub const HOME_CY: f64 = 0.215;

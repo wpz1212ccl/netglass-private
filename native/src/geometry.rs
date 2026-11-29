@@ -384,6 +384,7 @@ fn distance_sq(r: Rect, x: i32, y: i32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mode;
 
     fn r(x: i32, y: i32, w: i32, h: i32) -> Rect {
         Rect::new(x, y, w, h)
@@ -400,7 +401,7 @@ mod tests {
     }
 
     fn island() -> SizeDip {
-        SizeDip::new(144.0, 34.0)
+        SizeDip::new(mode::ISLAND_W, mode::ISLAND_H)
     }
 
     #[test]
