@@ -50,6 +50,7 @@ mod netmon;
 mod number;
 mod obs;
 mod probe;
+mod project;
 mod render;
 mod tray;
 mod view;
@@ -259,8 +260,6 @@ struct App {
     applied: u8,
     visible: bool,
 
-    hist: [f64; HIST],
-    up_hist: [f64; HIST],
     unit_mb: bool,
     hover: bool,
     /// 岛态按下（玻璃 brightness .965）。
@@ -282,19 +281,8 @@ struct App {
     breathe_t0: Instant,
     last_tick: Instant,
 
-    title: String,
-    state: String,
-    wifi: String,
-    wifi_ok: bool,
-    /// 底栏代理值 + 详情第 5 格代理值（同一份 probe 载荷的两种文案）。
-    foot_proxy: String,
-    proxy_tone: card::Tone,
-    detail_proxy: String,
-    detail_tone: card::Tone,
-    latency: Option<f64>,
-    link_mbps: Option<f64>,
-    down: (String, String),
-    up: (String, String),
+    rates: project::Rates,
+    published: bool,
     last_key: String,
     probe_log_key: String,
     /// 展开态 hover 时间轴（16 ms 定时器只在动画期间运行）。
@@ -377,7 +365,6 @@ impl App {
             0
         };
         let tint = self.tint.current();
-        let details = self.detail_cells();
         let now_ms = self.hover_now();
         let mut hover_fx = self.hover_anim.at(now_ms);
         if anim::reduced_motion() {
@@ -388,39 +375,30 @@ impl App {
                 cell.dy = 0.0;
             }
         }
-        let mut dot = render::DotPaint {
-            rgb: tint.rgb,
-            glow: tint.glow,
-            alpha,
-            scale,
-            phase,
-        };
-        if self.dot_unknown() {
-            dot.rgb = (0x9A, 0xA1, 0xAA);
-            dot.glow = 0.0;
-        }
-        render::Frame {
-            title: self.title.clone(),
-            state: self.display_state(),
-            down_value: self.down.0.clone(),
-            down_unit: self.down.1.clone(),
-            up_value: self.up.0.clone(),
-            up_unit: self.up.1.clone(),
-            wifi: self.wifi.clone(),
-            wifi_ok: self.wifi_ok,
-            proxy: self.foot_proxy.clone(),
-            proxy_tone: self.proxy_tone,
-            details,
-            hist: if self.view.history_visible {
-                self.hist.to_vec()
-            } else {
-                Vec::new()
-            },
-            hover: self.hover,
+        project::project(&project::FrameInput {
+            page: self.view_input(),
             hover_fx,
             active: self.active,
-            dot,
             content_alpha: self.content_alpha(),
+            dot: project::DotInput {
+                rgb: tint.rgb,
+                glow: tint.glow,
+                alpha,
+                scale,
+                phase,
+            },
+            booting: !self.published,
+        })
+    }
+
+    fn view_input(&self) -> project::ViewInput<'_> {
+        project::ViewInput {
+            view: &self.view,
+            facts: self.facts.as_ref(),
+            rates: &self.rates,
+            hint: self.hint_active(),
+            locked: self.locked.is_on(),
+            hover: self.hover,
         }
     }
 
@@ -430,18 +408,6 @@ impl App {
 
     fn hint_active(&self) -> bool {
         !self.locked.is_on() && self.hint_until.is_some_and(|t| Instant::now() < t)
-    }
-
-    fn display_state(&self) -> String {
-        if self.hint_active() {
-            return "双击收回 · 拖动移动".to_string();
-        }
-        // 现版前端把锁定状态拼在连接状态后面。
-        lock::state_text(&self.state, self.locked.is_on())
-    }
-
-    fn dot_unknown(&self) -> bool {
-        proxy_unknown(self.facts.as_ref())
     }
 
     /// 内容不透明度：退场（旧内容淡出）→ 0（纯形状）→ 进场（新内容淡入）。
@@ -1139,7 +1105,7 @@ impl App {
         if let Some(f) = last {
             let now = f.now;
             self.view = view::reduce(&self.view, &f, now);
-            let probe_key = probe_log_key(&self.view);
+            let probe_key = project::probe_log_key(&self.view);
             if probe_key != self.probe_log_key {
                 self.probe_log_key = probe_key.clone();
                 log_line(&format!("probe state={probe_key}"));
@@ -1157,7 +1123,7 @@ impl App {
 
         let color = self
             .dot_override
-            .unwrap_or_else(|| dot_of(&self.view.accelerator));
+            .unwrap_or_else(|| project::dot_of(&self.view.accelerator));
         if color != self.dot_target {
             self.dot_target = color;
             self.tint.set(color);
@@ -1169,8 +1135,6 @@ impl App {
         if !self.visible {
             return;
         }
-        // 形变期间由 morph 时间轴独占呈现：这里只更新数据（采样已写进 hist /
-        // 弹簧目标），绝不能 repaint —— 否则旧形态画布会盖掉纯形状帧。
         if self.morph.is_some() {
             return;
         }
@@ -1178,7 +1142,10 @@ impl App {
             self.maybe_show_hint();
         }
         let mut need = false;
-        let key = self.content_key();
+        let key = project::content_key(
+            &self.view_input(),
+            self.current_mode() == mode::UiMode::Island,
+        );
         if key != self.last_key {
             self.last_key = key;
             need = true;
@@ -1196,196 +1163,13 @@ impl App {
     }
 
     fn publish(&mut self) {
-        let adapter = match &self.facts {
-            Some(f) => match &f.egress.route {
-                facts::RouteFacts::Present(a) => Some(a.clone()),
-                _ => None,
-            },
-            None => None,
-        };
-        self.title = match &adapter {
-            Some(a) => a
-                .alias
-                .clone()
-                .filter(|alias| !alias.is_empty())
-                .unwrap_or_else(|| route_kind_text(a.kind).to_string()),
-            None => match self.facts.as_ref().map(|f| &f.egress.route) {
-                Some(facts::RouteFacts::Absent) => "无出口".to_string(),
-                _ => "未知".to_string(),
-            },
-        };
-        let v = &self.view;
-        self.state = v.egress.text().to_string();
-        self.wifi = v.wifi.text().to_string();
-        self.wifi_ok = v.wifi.is_connected();
-        self.foot_proxy = v.accelerator.text();
-        self.proxy_tone = tone_of(v.accelerator.tone());
-        self.detail_proxy = v
-            .probe_detail
-            .clone()
-            .unwrap_or_else(|| v.accelerator.text());
-        self.detail_tone = tone_of(v.accelerator.tone());
-        self.latency = v.last_proxy_ok_ms.map(f64::from);
-        self.link_mbps = adapter.and_then(|a| a.link_bps.map(|bps| bps as f64 / 1.0e6));
-        self.down = (
-            v.down.text.clone(),
-            v.down
-                .unit
-                .map(|unit| unit.as_str().to_string())
-                .unwrap_or_default(),
-        );
-        self.up = (
-            v.up.text.clone(),
-            v.up.unit
-                .map(|unit| unit.as_str().to_string())
-                .unwrap_or_default(),
-        );
-        self.sync_history();
+        self.rates = project::Rates::capture(&self.view);
+        self.published = true;
     }
 
-    fn sync_history(&mut self) {
-        self.hist = [0.0; HIST];
-        self.up_hist = [0.0; HIST];
-        let down = self.view.history.down();
-        let up = self.view.history.up();
-        let dn = down.len().min(HIST);
-        if dn > 0 {
-            self.hist[HIST - dn..].copy_from_slice(&down[down.len() - dn..]);
-        }
-        let un = up.len().min(HIST);
-        if un > 0 {
-            self.up_hist[HIST - un..].copy_from_slice(&up[up.len() - un..]);
-        }
-    }
-
-    fn detail_cells(&self) -> [card::DetailRow; 5] {
-        let (latency, latency_tone) = self.latency_cell();
-        [
-            card::DetailRow {
-                label: "延迟",
-                value: latency,
-                tone: latency_tone,
-                span2: false,
-            },
-            card::DetailRow {
-                label: "峰值",
-                value: self.peak_cell(),
-                tone: card::Tone::Normal,
-                span2: false,
-            },
-            card::DetailRow {
-                label: "链路",
-                value: self.link_cell(),
-                tone: card::Tone::Normal,
-                span2: false,
-            },
-            card::DetailRow {
-                label: "SSID",
-                value: self.ssid_cell(),
-                tone: card::Tone::Normal,
-                span2: false,
-            },
-            card::DetailRow {
-                label: "代理",
-                value: self.detail_proxy.clone(),
-                tone: self.detail_tone,
-                span2: true,
-            },
-        ]
-    }
-
-    fn latency_cell(&self) -> (String, card::Tone) {
-        latency_text(&self.view)
-    }
-
-    fn peak_cell(&self) -> String {
-        self.view
-            .peak_down
-            .map(|bps| {
-                let (number, unit) = card::format_rate(bps);
-                format!("{number} {unit}")
-            })
-            .unwrap_or_else(|| "—".to_string())
-    }
-
-    fn link_cell(&self) -> String {
-        let route_absent = matches!(
-            self.facts.as_ref().map(|f| &f.egress.route),
-            Some(facts::RouteFacts::Absent)
-        );
-        if route_absent && self.facts.as_ref().and_then(|f| f.egress.route_v6) == Some(true) {
-            return "仅 IPv6".to_string();
-        }
-        if self.view.wifi.is_connected() {
-            if let Some(summary) = self.facts.as_ref().and_then(|f| wifi_summary(&f.wifi)) {
-                return summary;
-            }
-        }
-        match self.link_mbps {
-            Some(mbps) => format!("{mbps:.0} Mbps"),
-            None => "—".to_string(),
-        }
-    }
-
-    fn ssid_cell(&self) -> String {
-        self.facts
-            .as_ref()
-            .and_then(|f| f.wifi.ssid.clone())
-            .unwrap_or_else(|| "—".to_string())
-    }
-
-    fn content_key(&self) -> String {
-        use std::fmt::Write as _;
-        // 胶囊只显示下行/上行；标题/曲线/代理都不可见，别为看不见的内容重绘。
-        if self.current_mode() == mode::UiMode::Island {
-            return format!(
-                "i|{:?}|{}|{} {}|{} {}",
-                self.view.egress,
-                self.dot_unknown(),
-                self.down.0,
-                self.down.1,
-                self.up.0,
-                self.up.1
-            );
-        }
-        let mut k = String::new();
-        let _ = write!(
-            k,
-            "{}|{}|{} {}|{} {}|{}|{}|{}|{:?}|{}|{:?}|{:?}|{:?}|{}",
-            self.title,
-            self.display_state(),
-            self.down.0,
-            self.down.1,
-            self.up.0,
-            self.up.1,
-            self.wifi,
-            self.wifi_ok,
-            self.foot_proxy,
-            self.proxy_tone,
-            self.detail_proxy,
-            self.detail_tone,
-            self.latency,
-            self.link_mbps,
-            self.hover
-        );
-        for cell in self.detail_cells() {
-            let _ = write!(k, "|{}={:?}", cell.value, cell.tone);
-        }
-        for v in self.hist.iter() {
-            let _ = write!(k, ",{v:.0}");
-        }
-        k.push('|');
-        for v in self.up_hist.iter() {
-            let _ = write!(k, ",{v:.0}");
-        }
-        k
-    }
-
-    /// 把弹簧当前值写进显示字符串（`Math.max(0, x)` 已在 values() 里钳过）。
     fn apply_number_values(&mut self) {
-        let (d, u) = self.numbers.values();
-        self.down = fmt_hysteresis(d, &mut self.unit_mb);
-        self.up = card::format_rate(u);
+        let (down, up) = self.numbers.values();
+        self.rates = project::Rates::animated(down, up, &mut self.unit_mb);
     }
 
     /// 16 ms 数字定时器：只在弹簧跑动时运行（30 fps 渲染闸在 number.rs）。
@@ -1994,106 +1778,6 @@ fn startup_warmup_ms(silent: bool, start_delay_sec: u32) -> u64 {
 
 fn should_post_mode(want: mode::UiMode, silent_pending: bool) -> bool {
     want == mode::UiMode::Hidden || mode::show_on_decide(want, silent_pending)
-}
-
-fn probe_log_key(view: &view::ViewState) -> String {
-    let kind = match &view.accelerator {
-        view::AcceleratorState::HostsResidue => "hosts-residue".to_string(),
-        view::AcceleratorState::AcceleratingUnverified => "accelerating-unverified".to_string(),
-        view::AcceleratorState::Accelerating(name) => format!("accelerating:{name}"),
-        view::AcceleratorState::ProxyBlocked => "proxy-blocked".to_string(),
-        view::AcceleratorState::ProxyOk(_) => "proxy-ok".to_string(),
-        view::AcceleratorState::NotAccelerating(name) => format!("not-accelerating:{name}"),
-        view::AcceleratorState::ProxyConfiguredNoEndpoint => "proxy-no-endpoint".to_string(),
-        view::AcceleratorState::Paused => "paused".to_string(),
-        view::AcceleratorState::Stale(_) => "stale".to_string(),
-        view::AcceleratorState::Off => "off".to_string(),
-        view::AcceleratorState::Unknown => "unknown".to_string(),
-    };
-    let error = view
-        .probe_error
-        .map(|error| format!("{error:?}"))
-        .unwrap_or_default();
-    let detail = match &view.accelerator {
-        view::AcceleratorState::HostsResidue
-        | view::AcceleratorState::AcceleratingUnverified
-        | view::AcceleratorState::NotAccelerating(_)
-        | view::AcceleratorState::ProxyConfiguredNoEndpoint
-        | view::AcceleratorState::Paused => view.probe_detail.clone().unwrap_or_default(),
-        _ => String::new(),
-    };
-    format!("{kind}|{error}|{detail}")
-}
-
-fn latency_text(view: &view::ViewState) -> (String, card::Tone) {
-    match &view.accelerator {
-        view::AcceleratorState::ProxyOk(ms) => (format!("{ms} ms"), card::Tone::Normal),
-        view::AcceleratorState::ProxyBlocked => match view.last_proxy_ok_ms {
-            Some(ms) => (format!("{ms} ms（过期）"), card::Tone::Warn),
-            None => ("不通".to_string(), card::Tone::Error),
-        },
-        view::AcceleratorState::Stale(ms) => (format!("{ms} ms（过期）"), card::Tone::Warn),
-        view::AcceleratorState::Paused => ("暂停".to_string(), card::Tone::Warn),
-        _ => ("—".to_string(), card::Tone::Normal),
-    }
-}
-
-fn proxy_unknown(facts: Option<&facts::SystemFacts>) -> bool {
-    match facts {
-        None => true,
-        Some(f) => {
-            f.proxy.listeners.is_none()
-                && f.proxy.accelerators.is_none()
-                && f.proxy.hosts_block.is_none()
-        }
-    }
-}
-
-fn tone_of(tone: view::Tone) -> card::Tone {
-    match tone {
-        view::Tone::Red => card::Tone::Error,
-        view::Tone::Amber => card::Tone::Warn,
-        view::Tone::Green | view::Tone::Orange | view::Tone::Grey => card::Tone::Normal,
-    }
-}
-
-fn dot_of(state: &view::AcceleratorState) -> island::DotColor {
-    match state {
-        view::AcceleratorState::Accelerating(name) => island::dot_color(std::slice::from_ref(name)),
-        view::AcceleratorState::HostsResidue | view::AcceleratorState::ProxyBlocked => {
-            island::DotColor::Red
-        }
-        view::AcceleratorState::AcceleratingUnverified
-        | view::AcceleratorState::NotAccelerating(_)
-        | view::AcceleratorState::ProxyConfiguredNoEndpoint => island::DotColor::Yellow,
-        view::AcceleratorState::ProxyOk(_) => island::DotColor::Green,
-        view::AcceleratorState::Paused
-        | view::AcceleratorState::Stale(_)
-        | view::AcceleratorState::Off
-        | view::AcceleratorState::Unknown => island::DotColor::Grey,
-    }
-}
-
-fn wifi_summary(wifi: &facts::WifiFacts) -> Option<String> {
-    let signal = wifi.signal_percent?;
-    let band = match wifi.band {
-        Some(facts::Band::B2_4G) => "2.4G",
-        Some(facts::Band::B5G) => "5G",
-        Some(facts::Band::B6G) => "6G",
-        None => return Some(format!("{signal}%")),
-    };
-    Some(format!("{band} · {signal}%"))
-}
-
-fn route_kind_text(kind: facts::EgressKind) -> &'static str {
-    match kind {
-        facts::EgressKind::Dialup => "拨号连接",
-        facts::EgressKind::Wifi => "WLAN",
-        facts::EgressKind::Ethernet => "以太网",
-        facts::EgressKind::Tun => "TUN",
-        facts::EgressKind::Vpn => "VPN",
-        facts::EgressKind::Unknown => "网络",
-    }
 }
 
 fn menu_anchor(anchor: config::Anchor) -> menu::Anchor {
@@ -3168,7 +2852,7 @@ fn facts_dump() {
         state.wifi.text(),
         state.accelerator,
         state.accelerator.text(),
-        dot_of(&state.accelerator)
+        project::dot_of(&state.accelerator)
     );
     println!(
         "view down={} {} up={} {} history={} probe_fresh={}",
@@ -3407,8 +3091,6 @@ fn run(args: &[String]) -> Result<()> {
         layout,
         applied: mode::mode_code(initial_mode),
         visible: start_visible,
-        hist: [0.0; HIST],
-        up_hist: [0.0; HIST],
         unit_mb: true,
         hover: false,
         active: false,
@@ -3426,18 +3108,8 @@ fn run(args: &[String]) -> Result<()> {
         timer_on: false,
         breathe_t0: Instant::now(),
         last_tick: Instant::now(),
-        title: "正在读取".to_string(),
-        state: "—".to_string(),
-        wifi: "—".to_string(),
-        wifi_ok: false,
-        foot_proxy: "未知".to_string(),
-        proxy_tone: card::Tone::Warn,
-        detail_proxy: "未知".to_string(),
-        detail_tone: card::Tone::Warn,
-        latency: None,
-        link_mbps: None,
-        down: ("—".to_string(), String::new()),
-        up: ("—".to_string(), String::new()),
+        rates: project::Rates::default(),
+        published: false,
         last_key: String::new(),
         probe_log_key: String::new(),
         hover_anim: fx::HoverAnim::new(),
@@ -3788,28 +3460,6 @@ fn run(args: &[String]) -> Result<()> {
 
 /// 窗口是否可见（探针线程用；跨线程读，避免每次去查 Win32）。
 static VISIBLE_FLAG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-fn fmt_hysteresis(v: f64, mb: &mut bool) -> (String, String) {
-    if !v.is_finite() || v < 1024.0 {
-        return ("0.0".to_string(), "MB/s".to_string());
-    }
-    let m = v / 1048576.0;
-    if *mb {
-        if m < 0.95 {
-            *mb = false;
-        }
-    } else if m > 1.05 {
-        *mb = true;
-    }
-    if *mb {
-        (format!("{m:.1}"), "MB/s".to_string())
-    } else {
-        (
-            format!("{}", (v / 1024.0).round() as i64),
-            "KB/s".to_string(),
-        )
-    }
-}
 
 /// `--fonts`：自证 DWrite 进程内 collection 真的包含 Inter 及五个字重。
 fn fonts() -> Result<()> {
@@ -4524,58 +4174,61 @@ mod integration {
 
     #[test]
     fn view_tones_map_to_card_tones() {
-        assert_eq!(tone_of(view::Tone::Red), card::Tone::Error);
-        assert_eq!(tone_of(view::Tone::Amber), card::Tone::Warn);
+        assert_eq!(project::tone_of(view::Tone::Red), card::Tone::Error);
+        assert_eq!(project::tone_of(view::Tone::Amber), card::Tone::Warn);
         for tone in [view::Tone::Green, view::Tone::Orange, view::Tone::Grey] {
-            assert_eq!(tone_of(tone), card::Tone::Normal);
+            assert_eq!(project::tone_of(tone), card::Tone::Normal);
         }
     }
 
     #[test]
     fn working_accelerators_colour_the_dot_orange_unless_sakura() {
-        assert_eq!(dot_of(&view::AcceleratorState::Off), island::DotColor::Grey);
         assert_eq!(
-            dot_of(&view::AcceleratorState::Unknown),
+            project::dot_of(&view::AcceleratorState::Off),
             island::DotColor::Grey
         );
         assert_eq!(
-            dot_of(&view::AcceleratorState::Stale(23)),
+            project::dot_of(&view::AcceleratorState::Unknown),
             island::DotColor::Grey
         );
         assert_eq!(
-            dot_of(&view::AcceleratorState::Paused),
+            project::dot_of(&view::AcceleratorState::Stale(23)),
             island::DotColor::Grey
         );
         assert_eq!(
-            dot_of(&view::AcceleratorState::ProxyBlocked),
+            project::dot_of(&view::AcceleratorState::Paused),
+            island::DotColor::Grey
+        );
+        assert_eq!(
+            project::dot_of(&view::AcceleratorState::ProxyBlocked),
             island::DotColor::Red
         );
         assert_eq!(
-            dot_of(&view::AcceleratorState::HostsResidue),
+            project::dot_of(&view::AcceleratorState::HostsResidue),
             island::DotColor::Red
         );
         assert_eq!(
-            dot_of(&view::AcceleratorState::AcceleratingUnverified),
+            project::dot_of(&view::AcceleratorState::AcceleratingUnverified),
             island::DotColor::Yellow
         );
         assert_eq!(
-            dot_of(&view::AcceleratorState::NotAccelerating("Watt".to_string())),
+            project::dot_of(&view::AcceleratorState::NotAccelerating("Watt".to_string())),
             island::DotColor::Yellow
         );
         assert_eq!(
-            dot_of(&view::AcceleratorState::ProxyConfiguredNoEndpoint),
+            project::dot_of(&view::AcceleratorState::ProxyConfiguredNoEndpoint),
             island::DotColor::Yellow
         );
         assert_eq!(
-            dot_of(&view::AcceleratorState::ProxyOk(23)),
+            project::dot_of(&view::AcceleratorState::ProxyOk(23)),
             island::DotColor::Green
         );
         assert_eq!(
-            dot_of(&view::AcceleratorState::Accelerating("Watt".to_string())),
+            project::dot_of(&view::AcceleratorState::Accelerating("Watt".to_string())),
             island::DotColor::Orange
         );
         assert_eq!(
-            dot_of(&view::AcceleratorState::Accelerating(
+            project::dot_of(&view::AcceleratorState::Accelerating(
                 "SakuraCat".to_string()
             )),
             island::DotColor::Red
@@ -4594,13 +4247,13 @@ mod integration {
             rx_bps: None,
             tx_bps: None,
         };
-        assert_eq!(wifi_summary(&wifi), Some("5G · 82%".to_string()));
+        assert_eq!(project::wifi_summary(&wifi), Some("5G · 82%".to_string()));
         let mut no_band = wifi.clone();
         no_band.band = None;
-        assert_eq!(wifi_summary(&no_band), Some("82%".to_string()));
+        assert_eq!(project::wifi_summary(&no_band), Some("82%".to_string()));
         let mut unknown = facts::WifiFacts::unknown();
         unknown.hardware = Some(true);
-        assert_eq!(wifi_summary(&unknown), None);
+        assert_eq!(project::wifi_summary(&unknown), None);
     }
 
     #[test]
@@ -4610,46 +4263,54 @@ mod integration {
             ..Default::default()
         };
         assert_eq!(
-            latency_text(&state),
+            project::latency_text(&state),
             ("23 ms".to_string(), card::Tone::Normal)
         );
 
         state.accelerator = view::AcceleratorState::Stale(23);
         assert_eq!(
-            latency_text(&state),
+            project::latency_text(&state),
             ("23 ms（过期）".to_string(), card::Tone::Warn)
         );
 
         state.accelerator = view::AcceleratorState::ProxyBlocked;
         state.last_proxy_ok_ms = Some(23);
         assert_eq!(
-            latency_text(&state),
+            project::latency_text(&state),
             ("23 ms（过期）".to_string(), card::Tone::Warn)
         );
 
         state.last_proxy_ok_ms = None;
         assert_eq!(
-            latency_text(&state),
+            project::latency_text(&state),
             ("不通".to_string(), card::Tone::Error)
         );
 
         state.accelerator = view::AcceleratorState::Paused;
-        assert_eq!(latency_text(&state), ("暂停".to_string(), card::Tone::Warn));
+        assert_eq!(
+            project::latency_text(&state),
+            ("暂停".to_string(), card::Tone::Warn)
+        );
 
         state.accelerator = view::AcceleratorState::Off;
-        assert_eq!(latency_text(&state), ("—".to_string(), card::Tone::Normal));
+        assert_eq!(
+            project::latency_text(&state),
+            ("—".to_string(), card::Tone::Normal)
+        );
     }
 
     #[test]
     fn unknown_proxy_facts_keep_the_dot_out_of_the_green() {
-        assert!(proxy_unknown(None));
+        assert!(project::proxy_unknown(None));
         let now = Instant::now();
-        assert!(proxy_unknown(Some(&facts::SystemFacts::unknown(now))));
+        assert!(project::proxy_unknown(Some(&facts::SystemFacts::unknown(
+            now
+        ))));
         let mut known = facts::SystemFacts::unknown(now);
         known.proxy.listeners = Some(Vec::new());
         known.proxy.accelerators = Some(Vec::new());
         known.proxy.hosts_block = Some(false);
-        assert!(!proxy_unknown(Some(&known)));
+        assert!(!project::proxy_unknown(Some(&known)));
     }
 
     #[test]
@@ -4662,7 +4323,10 @@ mod integration {
             facts::EgressKind::Vpn,
             facts::EgressKind::Unknown,
         ];
-        let mut labels: Vec<&str> = kinds.iter().map(|kind| route_kind_text(*kind)).collect();
+        let mut labels: Vec<&str> = kinds
+            .iter()
+            .map(|kind| project::route_kind_text(*kind))
+            .collect();
         labels.sort_unstable();
         labels.dedup();
         assert_eq!(labels.len(), kinds.len());
@@ -4691,20 +4355,20 @@ mod integration {
             accelerator: view::AcceleratorState::ProxyOk(23),
             ..Default::default()
         };
-        let first = probe_log_key(&state);
+        let first = project::probe_log_key(&state);
         state.accelerator = view::AcceleratorState::ProxyOk(99);
-        assert_eq!(probe_log_key(&state), first);
+        assert_eq!(project::probe_log_key(&state), first);
         state.accelerator = view::AcceleratorState::ProxyBlocked;
-        let blocked = probe_log_key(&state);
+        let blocked = project::probe_log_key(&state);
         assert_ne!(blocked, first);
         state.probe_error = Some(facts::ProbeError::Timeout);
-        let timeout = probe_log_key(&state);
+        let timeout = project::probe_log_key(&state);
         assert_ne!(timeout, blocked);
         state.probe_error = Some(facts::ProbeError::Tcp);
-        assert_ne!(probe_log_key(&state), timeout);
+        assert_ne!(project::probe_log_key(&state), timeout);
         state.accelerator = view::AcceleratorState::Accelerating("Watt".to_string());
-        let watt = probe_log_key(&state);
+        let watt = project::probe_log_key(&state);
         state.accelerator = view::AcceleratorState::Accelerating("SakuraCat".to_string());
-        assert_ne!(probe_log_key(&state), watt);
+        assert_ne!(project::probe_log_key(&state), watt);
     }
 }
