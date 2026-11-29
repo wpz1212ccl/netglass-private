@@ -1,6 +1,6 @@
-//! 数字弹簧：把前端 `Spring(k=175, c=21)` 原样移植为原生插值（P3-7）。
+//! 数字弹簧：`Spring(k=175, c=21)` 的纯 Rust 插值（P3-7）。
 //!
-//! 对照 `src/index.html`：
+//! 插值对照：
 //! - `Spring.step(dt)`：`v += (-k*(x-t) - c*v)*dt; x += v*dt`，k=175、c=21
 //! - `frame()`：dt 上限 0.05 s、30 fps 渲染上限、`animUntil = kick + 300ms`、
 //!   settled = `|x-t|<1 && |v|<1`，落定即吸附并停表

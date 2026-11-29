@@ -1,7 +1,7 @@
 //! 展开卡片的纯几何/排版逻辑：squircle 轮廓、CSS 对照尺寸、hover 详情文案。
 //!
-//! 所有数值对照 `src/index.html` 的 `.card` / `.top` / `.main` / `.foot` /
-//! `.details` / `.chart`；绘制（D2D）在 render.rs。
+//! 数值标尺为 `.card` / `.top` / `.main` / `.foot` / `.details` / `.chart`；
+//! 绘制（D2D）在 render.rs。
 
 /// `border-radius:35px`（逻辑 px）。
 pub const RADIUS: f32 = 35.0;

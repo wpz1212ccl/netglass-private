@@ -1,6 +1,6 @@
 //! 形变时间轴（P3-6）：内容退场 → 形状形变 → 内容进场。
 //!
-//! 对照 `src/index.html`：
+//! 时间轴对照：
 //! - `net-morph`：内容立刻开始退场（`.morphing .inner/.mini` opacity .12s）
 //! - 形状弹簧 `motion_for`：展开 0.42/0.54 delay 90 ms、收回 0.34/0.62 delay 50 ms
 //!   ——delay 期间窗口还没动，正好让文字先淡出

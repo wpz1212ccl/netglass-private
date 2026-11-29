@@ -1,7 +1,7 @@
 //! 胶囊态（岛）的纯逻辑：呼吸相位、三态色、颜色插值、玻璃亮度。
 //!
 //! 这里只放不依赖 Win32/D2D 的决策，便于单测；绘制与定时器在 render.rs / main.rs。
-//! 数值全部对照 `src/index.html` 的 `.mdot` / `breatheTick` / `.pillbg`。
+//! 数值标尺为 `.mdot` / `breatheTick` / `.pillbg`。
 
 use std::time::Duration;
 

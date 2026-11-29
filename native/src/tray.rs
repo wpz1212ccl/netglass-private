@@ -38,7 +38,7 @@ pub const WM_TRAYICON: u32 = crate::window::WM_APP_TRAY;
 const TRAY_ID: u32 = 1;
 /// tooltip 与现版一致。
 const TOOLTIP: &str = "NetGlass";
-/// 内嵌的 PNG（从 `src-tauri/icons/tray.png` 复制，32×32 RGBA）。
+/// 内嵌的 PNG（32×32 RGBA）。
 const TRAY_PNG: &[u8] = include_bytes!("../assets/tray.png");
 
 const MENU_WATCHDOG_MS: u64 = 4000;

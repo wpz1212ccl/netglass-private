@@ -2,7 +2,7 @@
 
 常驻 Windows 桌面的小型网络状态显示工具。它只负责"看见"：测量并呈现当前网络的实际状态，不加速、不限速、不修复网络。
 
-v1.1 起采用单进程原生渲染（Win32 layered window + Direct2D + DirectWrite），不再依赖 WebView2。`src-tauri/` 与 `src/` 是 legacy 的 WebView 版与前端，仅作回退参照，不参与 `native/` 的构建。
+v1.1 起采用单进程原生渲染（Win32 layered window + Direct2D + DirectWrite），不再依赖 WebView2。legacy 的 WebView 版与前端（原 `src-tauri/`、`src/`）已在 v1.2 退役，可从 tag `webview-final` 取回，不参与 `native/` 的构建。
 
 ## 构建
 
@@ -136,13 +136,13 @@ CI（`.github/workflows/ci.yml`）在 `windows-latest` 上以 `native/` 为工�
 
 - 本项目代码：MIT，见 `LICENSE`
 - **Inter** 字体（`native/assets/inter-400.ttf`、`inter-450.ttf`、`inter-500.ttf`、`inter-560.ttf`、`inter-600.ttf`）：Copyright (c) 2016 The Inter Project Authors，SIL Open Font License 1.1，完整许可见 `native/assets/INTER-OFL.txt`
-- **托盘图标**（`native/assets/tray.png`，32×32 RGBA）：自制 Wi-Fi 弧形图标，随 T6 托盘实现进入仓库，从 `src-tauri/icons/tray.png` 复制（见 `native/src/tray.rs`）；仓库内没有第三方图标素材或图标下载脚本
+- **托盘图标**（`native/assets/tray.png`，32×32 RGBA）：自制 Wi-Fi 弧形图标，随 T6 托盘实现进入仓库（原样取自 tag `webview-final` 的 `src-tauri/icons/tray.png`，见 `native/src/tray.rs`）；仓库内没有第三方图标素材或图标下载脚本
 
 ## 仓库结构
 
 ```
 native/        v1.1 原生实现（构建对象）
-src-tauri/     legacy WebView 版（回退参照，不参与构建）
-src/           legacy 前端（回退参照）
 docs/          规格、ADR、性能与验收文档
 ```
+
+legacy WebView 版与前端（原 `src-tauri/`、`src/`）已退役，回退点在 tag `webview-final`。

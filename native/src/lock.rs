@@ -31,7 +31,7 @@ impl Lock {
     }
 }
 
-/// 状态行文案：现版前端把 `已锁定` 拼在连接状态后面（`index.html:478/654`）。
+/// 状态行文案：现版前端把 `已锁定` 拼在连接状态后面。
 pub fn state_text(conn: &str, locked: bool) -> String {
     if locked {
         format!("{conn} · 已锁定")

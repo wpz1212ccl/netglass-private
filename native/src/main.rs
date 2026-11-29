@@ -436,7 +436,7 @@ impl App {
         if self.hint_active() {
             return "双击收回 · 拖动移动".to_string();
         }
-        // 现版前端把锁定状态拼在连接状态后面（`index.html:478`）。
+        // 现版前端把锁定状态拼在连接状态后面。
         lock::state_text(&self.state, self.locked.is_on())
     }
 

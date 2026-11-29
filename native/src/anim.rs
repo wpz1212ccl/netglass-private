@@ -6,9 +6,8 @@
 //! 阻尼弹簧，目标可随时打断重定向，位置与速度连续，因此快速点击/切前台
 //! 不会看到跳变。
 //!
-//! 从 `src-tauri/src/anim.rs` 原样移植：弹簧与打断逻辑一字未改，只把
-//! 「HWND + GetWindowRect/SetWindowPos」换成注入的 `Target`，因此本模块
-//! 零 Win32 依赖、可单测。
+//! 弹簧与打断逻辑一字未改，只把「HWND + GetWindowRect/SetWindowPos」换成
+//! 注入的 `Target`，因此本模块零 Win32 依赖、可单测。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};

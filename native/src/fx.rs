@@ -1,6 +1,6 @@
 //! Hover 详情时间轴：CSS `cubic-bezier(.6,0,.25,1)` 的纯 Rust 复刻。
 //!
-//! 对照 `src/index.html`：
+//! 时间轴对照：
 //! - `.details` opacity .22s / transform .4s，delay .06s（进场）
 //! - `.cell` opacity .2s / transform .42s，错峰 delay .04/.08/.12/.16/.20s
 //! - `.foot` 淡出 .07s；`.chart` 淡出 .1s linear

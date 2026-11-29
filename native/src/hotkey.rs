@@ -1,6 +1,6 @@
 //! 全局快捷键（P4-2）：候选序与锁定菜单文案。
 //!
-//! 对照 `src-tauri/src/main.rs:876-884`：`Ctrl+Alt+L` 可能被别的程序占用，
+//! `Ctrl+Alt+L` 可能被别的程序占用，
 //! 按候选顺序注册，取第一个成功的；菜单里显示**实际注册到**的那个。
 
 use windows::Win32::Foundation::HWND;
